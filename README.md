@@ -15,7 +15,7 @@
 - 今日（全タイムゾーンをカバーするためUTC前日0時）から `SYNC_DAYS` 日先までを同期ウィンドウとして初回フル同期
 - 2回目以降はGoogle Calendar API v3の `syncToken` で増分同期（新規作成は同期ウィンドウ内に制限）。また `FULL_SYNC_INTERVAL_DAYS`（デフォルト7日）ごとに定期フル同期を挟み、時間経過でウィンドウ内に入った既存予定を取りこぼさないように補完
 - `410 Gone` 時は `syncToken` を破棄してフル同期に復帰（未変更の既存ペアは片側通知でも 0 サブリクエストでスキップ）
-- D1にイベントペア、syncToken、OAuthトークン、ロック、実行履歴を保存（対象イベントIDのみチャンク取得、`sync_runs` は直近200件を保持）
+- D1にイベントペア、syncToken、OAuthトークン、ロック、実行履歴を保存（対象イベントIDのみ `DB.batch()` で一括取得、`MAX_DB_QUERIES` で D1 クエリ数も上限制御、`sync_runs` は直近200件を保持）
 - Cronと手動実行が重ならないようD1ロックを使用
 - Google APIの `429` / `403 (rateLimitExceeded / userRateLimitExceeded)` / `5xx` をリトライ（`Retry-After` は上限15秒でキャップ、予算残量も考慮）
 - `If-Match` (ETag) により更新・削除時の同時編集競合による上書き・誤削除を防止
@@ -89,6 +89,7 @@ CALENDAR_B_ID=tsucchy.me@gmail.com
 SYNC_DAYS=365
 ENABLE_DELETE_SYNC=true
 MAX_SUBREQUESTS=40
+MAX_DB_QUERIES=40
 FULL_SYNC_INTERVAL_DAYS=7
 ```
 
@@ -101,7 +102,7 @@ npx wrangler secret put GOOGLE_CLIENT_SECRET
 npx wrangler secret put OAUTH_REDIRECT_URI
 ```
 
-`CALENDAR_A_ID` / `CALENDAR_B_ID` / `SYNC_DAYS` / `ENABLE_DELETE_SYNC` / `MAX_SUBREQUESTS` / `FULL_SYNC_INTERVAL_DAYS` は [wrangler.toml](wrangler.toml) の `[vars]` に入っています。Cloudflare Workers の Paid プランで1回の処理件数を増やしたい場合は `MAX_SUBREQUESTS` を調整できます（Free プランの上限は 50）。`FULL_SYNC_INTERVAL_DAYS` は `0` にすると定期フル同期を無効化できます。
+`CALENDAR_A_ID` / `CALENDAR_B_ID` / `SYNC_DAYS` / `ENABLE_DELETE_SYNC` / `MAX_SUBREQUESTS` / `MAX_DB_QUERIES` / `FULL_SYNC_INTERVAL_DAYS` は [wrangler.toml](wrangler.toml) の `[vars]` に入っています。Cloudflare Workers の Paid プランで1回の処理件数を増やしたい場合は `MAX_SUBREQUESTS`・`MAX_DB_QUERIES` を調整できます（Free プランの上限はそれぞれ 50）。`FULL_SYNC_INTERVAL_DAYS` は `0` にすると定期フル同期を無効化できます。
 
 ## ローカル起動・テスト
 

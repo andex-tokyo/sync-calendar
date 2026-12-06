@@ -32,22 +32,27 @@ afterEach(() => {
   globalThis.fetch = ORIGINAL_FETCH;
 });
 
-function createD1FromSqlite(db: DatabaseSync): D1Database {
+function createD1FromSqlite(db: DatabaseSync, counter: { queries: number }): D1Database {
   const wrapStatement = (sql: string, bound: unknown[] = []) => ({
+    __sql: sql,
+    __bound: bound,
     bind(...values: unknown[]) {
       return wrapStatement(sql, values);
     },
     async first<T = Record<string, unknown>>(): Promise<T | null> {
+      counter.queries++;
       const stmt = db.prepare(sql);
       const row = stmt.get(...(bound as never[])) as T | undefined;
       return row ?? null;
     },
     async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
+      counter.queries++;
       const stmt = db.prepare(sql);
       const rows = stmt.all(...(bound as never[])) as T[];
       return { results: rows };
     },
     async run(): Promise<{ success: boolean }> {
+      counter.queries++;
       const stmt = db.prepare(sql);
       stmt.run(...(bound as never[]));
       return { success: true };
@@ -57,11 +62,33 @@ function createD1FromSqlite(db: DatabaseSync): D1Database {
   return {
     prepare(sql: string) {
       return wrapStatement(sql);
+    },
+    async batch<T = Record<string, unknown>>(statements: Array<{ __sql: string; __bound: unknown[] }>): Promise<Array<{ results: T[]; success: boolean }>> {
+      counter.queries++;
+      const results: Array<{ results: T[]; success: boolean }> = [];
+      db.exec("BEGIN");
+      try {
+        for (const s of statements) {
+          const stmt = db.prepare(s.__sql);
+          if (/^\s*SELECT\b/i.test(s.__sql)) {
+            const rows = stmt.all(...(s.__bound as never[])) as T[];
+            results.push({ results: rows, success: true });
+          } else {
+            stmt.run(...(s.__bound as never[]));
+            results.push({ results: [], success: true });
+          }
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+      return results;
     }
   } as unknown as D1Database;
 }
 
-function createTestEnv(overrides: Partial<Env> = {}): { env: Env; db: DatabaseSync } {
+function createTestEnv(overrides: Partial<Env> = {}): { env: Env; db: DatabaseSync; dbCounter: { queries: number } } {
   const db = new DatabaseSync(":memory:");
   db.exec(MIGRATION_SQL);
   db.prepare(
@@ -69,8 +96,9 @@ function createTestEnv(overrides: Partial<Env> = {}): { env: Env; db: DatabaseSy
      VALUES ('google', 'test-access-token', 'test-refresh-token', ?)`
   ).run(Date.now() + 60 * 60 * 1000);
 
+  const dbCounter = { queries: 0 };
   const env: Env = {
-    DB: createD1FromSqlite(db),
+    DB: createD1FromSqlite(db, dbCounter),
     ADMIN_TOKEN: "test-admin-token",
     GOOGLE_CLIENT_ID: "client-id",
     GOOGLE_CLIENT_SECRET: "client-secret",
@@ -80,10 +108,11 @@ function createTestEnv(overrides: Partial<Env> = {}): { env: Env; db: DatabaseSy
     SYNC_DAYS: "365",
     ENABLE_DELETE_SYNC: "true",
     MAX_SUBREQUESTS: "200",
+    MAX_DB_QUERIES: "200",
     ...overrides
   };
 
-  return { env, db };
+  return { env, db, dbCounter };
 }
 
 interface StoredCalEvent extends CalendarEvent {
@@ -1229,5 +1258,47 @@ describe("end-to-end sync consistency scenarios", () => {
     assert.equal(rFull.stats?.fullSyncs, 2);
     assert.equal(rFull.stats?.createdB, 1);
     assert.equal(api.calendars.get(CAL_B)!.size, 1);
+  });
+
+  it("stays strictly under D1 query budget via batching and partial stops even with 120 matching events and bulk writes", async () => {
+    const { env, db, dbCounter } = createTestEnv({ MAX_SUBREQUESTS: "40", MAX_DB_QUERIES: "40" });
+    const api = new FakeGoogleCalendarServer();
+    api.install();
+
+    // 120 already-matching events on both calendars (would previously take 120+ D1 queries!)
+    for (let i = 1; i <= 120; i++) {
+      const start = { dateTime: futureIso(i, 9) };
+      const end = { dateTime: futureIso(i, 10) };
+      api.putEvent(CAL_A, { id: `a-match-${i}`, summary: `Matched ${i}`, start, end });
+      api.putEvent(CAL_B, { id: `b-match-${i}`, summary: `Matched ${i}`, start, end });
+    }
+
+    dbCounter.queries = 0;
+    const r1 = await runSync(env, "manual");
+    assert.equal(r1.ok, true);
+    assert.equal(r1.partial, false);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM event_pairs").get()?.c, 120);
+    // 120 paired inserts + lookups + lock + finalize must all fit well under 40 D1 queries (batching)
+    assert.ok(dbCounter.queries <= 20, `expected <= 20 D1 queries, got ${dbCounter.queries}`);
+
+    // Now edit 45 events on A with a tight MAX_DB_QUERIES=25 -> must stop safely without exceeding 25 D1 queries per run
+    const tightEnv: Env = { ...env, MAX_SUBREQUESTS: "200", MAX_DB_QUERIES: "25" };
+    for (let i = 1; i <= 45; i++) {
+      const existing = api.calendars.get(CAL_A)!.get(`a-match-${i}`)!;
+      api.putEvent(CAL_A, { ...existing, summary: `Updated ${i}` });
+    }
+
+    let runs = 0;
+    let res: Awaited<ReturnType<typeof runSync>>;
+    do {
+      runs++;
+      dbCounter.queries = 0;
+      res = await runSync(tightEnv, "manual");
+      assert.equal(res.ok, true);
+      assert.ok(dbCounter.queries <= 25, `run ${runs} exceeded MAX_DB_QUERIES=25: used ${dbCounter.queries}`);
+    } while (res.partial && runs < 10);
+
+    assert.equal(res.partial, false);
+    assert.equal(api.calendars.get(CAL_B)!.get("b-match-45")?.summary, "Updated 45");
   });
 });

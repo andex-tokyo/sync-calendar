@@ -9,6 +9,7 @@ export interface Env {
   SYNC_DAYS: string;
   ENABLE_DELETE_SYNC: string;
   MAX_SUBREQUESTS?: string;
+  MAX_DB_QUERIES?: string;
   FULL_SYNC_INTERVAL_DAYS?: string;
 }
 
@@ -139,9 +140,13 @@ const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const DEFAULT_SYNC_DAYS = 60;
 const DEFAULT_MAX_SUBREQUESTS = 40;
 const MIN_MAX_SUBREQUESTS = 10;
+const DEFAULT_MAX_DB_QUERIES = 40;
+const MIN_MAX_DB_QUERIES = 10;
+const DB_RESERVE_FOR_FINALIZE = 4;
 const DEFAULT_FULL_SYNC_INTERVAL_DAYS = 7;
 const MAX_RETRY_AFTER_MS = 15 * 1000;
 const D1_IN_CHUNK_SIZE = 80;
+const D1_BATCH_CHUNK_SIZE = 50;
 const MAX_SYNC_RUNS_TO_KEEP = 200;
 
 const jsonHeaders = {
@@ -232,26 +237,28 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
   const owner = `${triggerType}:${runId}`;
   const stats = emptyStats();
   const outcome: RunOutcome = { partial: false, retryableFailure: false };
+  const config = getConfig(env);
+  const dbBudget = new ApiBudget(config.maxDbQueries);
 
+  dbBudget.consume();
   await env.DB.prepare(
     "INSERT INTO sync_runs (id, trigger_type, status, started_at, stats_json) VALUES (?, ?, 'running', ?, ?)"
   ).bind(runId, triggerType, startedAt, JSON.stringify(stats)).run();
 
-  const lock = await acquireLock(env, owner);
+  const lock = await acquireLock(env, owner, dbBudget);
   if (!lock) {
-    await finishRun(env, runId, "skipped", "sync_already_running", stats);
+    await finishRun(env, runId, "skipped", "sync_already_running", stats, dbBudget);
     return { ok: false, message: "sync_already_running", stats };
   }
 
   try {
-    const config = getConfig(env);
     const budget = new ApiBudget(config.maxSubrequests);
-    const accessToken = await getAccessToken(env, budget);
+    const accessToken = await getAccessToken(env, budget, dbBudget);
     const range = syncRange(config.syncDays);
 
     const [aChanges, bChanges] = await Promise.all([
-      listChangedEvents(env, accessToken, config.calendarAId, range, config.fullSyncIntervalMs, stats, budget),
-      listChangedEvents(env, accessToken, config.calendarBId, range, config.fullSyncIntervalMs, stats, budget)
+      listChangedEvents(env, accessToken, config.calendarAId, range, config.fullSyncIntervalMs, stats, budget, dbBudget),
+      listChangedEvents(env, accessToken, config.calendarBId, range, config.fullSyncIntervalMs, stats, budget, dbBudget)
     ]);
 
     const eventMapA = eventMapById(aChanges.events);
@@ -259,7 +266,7 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
     const uniqueAEvents = [...eventMapA.values()];
     const uniqueBEvents = [...eventMapB.values()];
 
-    const { pairMaps, expandedCancelledPairs } = await loadPairMapsForEvents(env, uniqueAEvents, uniqueBEvents);
+    const { pairMaps, expandedCancelledPairs } = await loadPairMapsForEvents(env, uniqueAEvents, uniqueBEvents, dbBudget);
     const expandedCancelledPairIds = new Set(expandedCancelledPairs.map((pair) => pair.pair_id));
     const newlyPairedIds = await pairExistingMatchingEvents(
       env,
@@ -267,7 +274,9 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
       uniqueBEvents,
       range,
       stats,
-      pairMaps
+      pairMaps,
+      dbBudget,
+      outcome
     );
 
     const touched = await collectTouchedPairs(
@@ -282,6 +291,7 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
       pairMaps,
       newlyPairedIds,
       budget,
+      dbBudget,
       outcome
     );
 
@@ -301,6 +311,7 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
         stats,
         pairMaps,
         budget,
+        dbBudget,
         outcome,
         aChanges.fullSync,
         bChanges.fullSync,
@@ -312,24 +323,34 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
 
     if (outcome.partial || outcome.retryableFailure) {
       const message = outcome.partial ? "partial_sync_budget_reached" : "partial_sync_retryable_conflict";
-      await finishRun(env, runId, "partial", message, stats);
-      log("warn", "sync_completed_partial", { runId, triggerType, message, stats, subrequestsUsed: budget.used });
+      await finishRun(env, runId, "partial", message, stats, dbBudget);
+      log("warn", "sync_completed_partial", {
+        runId,
+        triggerType,
+        message,
+        stats,
+        subrequestsUsed: budget.used,
+        dbQueriesUsed: dbBudget.used
+      });
       return { ok: true, partial: true, message, stats };
     }
 
-    await saveSyncToken(env, config.calendarAId, aChanges.nextSyncToken, aChanges.fullSync);
-    await saveSyncToken(env, config.calendarBId, bChanges.nextSyncToken, bChanges.fullSync);
-
-    await finishRun(env, runId, "success", "ok", stats);
-    await cleanupOldSyncRuns(env);
-    log("info", "sync_completed", { runId, triggerType, stats, subrequestsUsed: budget.used });
+    await finalizeSuccessfulRun(env, runId, config, aChanges, bChanges, stats, dbBudget);
+    await cleanupOldSyncRuns(env, dbBudget);
+    log("info", "sync_completed", {
+      runId,
+      triggerType,
+      stats,
+      subrequestsUsed: budget.used,
+      dbQueriesUsed: dbBudget.used
+    });
     return { ok: true, partial: false, message: "ok", stats };
   } catch (error) {
-    await finishRun(env, runId, "failed", errorMessage(error), stats);
-    log("error", "sync_failed", { runId, triggerType, error: errorMessage(error), stats });
+    await finishRun(env, runId, "failed", errorMessage(error), stats, dbBudget);
+    log("error", "sync_failed", { runId, triggerType, error: errorMessage(error), stats, dbQueriesUsed: dbBudget.used });
     throw error;
   } finally {
-    await releaseLock(env, owner);
+    await releaseLock(env, owner, dbBudget);
   }
 }
 
@@ -345,6 +366,7 @@ async function collectTouchedPairs(
   pairMaps: PairMaps,
   newlyPairedIds: Set<string>,
   budget: ApiBudget,
+  dbBudget: ApiBudget,
   outcome: RunOutcome
 ): Promise<EventPair[]> {
   const pairs = new Map<string, EventPair>();
@@ -361,6 +383,7 @@ async function collectTouchedPairs(
       pairMaps,
       newlyPairedIds,
       budget,
+      dbBudget,
       outcome
     );
     if (pair) pairs.set(pair.pair_id, pair);
@@ -378,6 +401,7 @@ async function collectTouchedPairs(
       pairMaps,
       newlyPairedIds,
       budget,
+      dbBudget,
       outcome
     );
     if (pair) pairs.set(pair.pair_id, pair);
@@ -398,7 +422,9 @@ async function pairExistingMatchingEvents(
   bEvents: CalendarEvent[],
   range: { timeMin: string; timeMax: string },
   stats: SyncStats,
-  pairMaps: PairMaps
+  pairMaps: PairMaps,
+  dbBudget: ApiBudget,
+  outcome: RunOutcome
 ): Promise<Set<string>> {
   const newlyPairedIds = new Set<string>();
   const availableB = new Map<string, CalendarEvent[]>();
@@ -410,6 +436,8 @@ async function pairExistingMatchingEvents(
     bucket.push(event);
     availableB.set(key, bucket);
   }
+
+  const pendingPairs: Array<{ pair: EventPair; stmt: D1PreparedStatement }> = [];
 
   for (const eventA of aEvents) {
     if (!shouldSyncEvent(eventA) || !isWithinSyncWindow(eventA, range) || pairMaps.byA.has(eventA.id)) continue;
@@ -433,7 +461,7 @@ async function pairExistingMatchingEvents(
       deleted_b_at: null
     };
 
-    await env.DB.prepare(
+    const stmt = env.DB.prepare(
       `INSERT INTO event_pairs (
         pair_id, calendar_a_event_id, calendar_b_event_id,
         last_synced_hash_a, last_synced_hash_b,
@@ -450,12 +478,30 @@ async function pairExistingMatchingEvents(
       pair.last_synced_updated_b,
       now,
       now
-    ).run();
+    );
 
-    addPairToMaps(pairMaps, pair);
-    newlyPairedIds.add(pair.pair_id);
-    stats.skipped++;
-    log("info", "existing_matching_events_paired", { eventAId: eventA.id, eventBId: eventB.id });
+    pendingPairs.push({ pair, stmt });
+  }
+
+  for (let i = 0; i < pendingPairs.length; i += D1_BATCH_CHUNK_SIZE) {
+    if (!dbBudget.canAfford(1 + DB_RESERVE_FOR_FINALIZE)) {
+      outcome.partial = true;
+      stats.deferred += pendingPairs.length - i;
+      break;
+    }
+    const chunk = pendingPairs.slice(i, i + D1_BATCH_CHUNK_SIZE);
+    dbBudget.consume();
+    await env.DB.batch(chunk.map((item) => item.stmt));
+
+    for (const { pair } of chunk) {
+      addPairToMaps(pairMaps, pair);
+      newlyPairedIds.add(pair.pair_id);
+      stats.skipped++;
+      log("info", "existing_matching_events_paired", {
+        eventAId: pair.calendar_a_event_id,
+        eventBId: pair.calendar_b_event_id
+      });
+    }
   }
 
   return newlyPairedIds;
@@ -472,6 +518,7 @@ async function findOrCreatePairForChangedEvent(
   pairMaps: PairMaps,
   newlyPairedIds: Set<string>,
   budget: ApiBudget,
+  dbBudget: ApiBudget,
   outcome: RunOutcome
 ): Promise<EventPair | null> {
   const existing = side === "a" ? pairMaps.byA.get(event.id) : pairMaps.byB.get(event.id);
@@ -492,7 +539,7 @@ async function findOrCreatePairForChangedEvent(
     return null;
   }
 
-  if (!budget.canAfford(1)) {
+  if (!budget.canAfford(1) || !dbBudget.canAfford(1 + DB_RESERVE_FOR_FINALIZE)) {
     outcome.partial = true;
     stats.deferred++;
     return null;
@@ -537,6 +584,7 @@ async function findOrCreatePairForChangedEvent(
   };
 
   try {
+    dbBudget.consume();
     await env.DB.prepare(
       `INSERT INTO event_pairs (
         pair_id, calendar_a_event_id, calendar_b_event_id,
@@ -566,6 +614,7 @@ async function reconcilePair(
   stats: SyncStats,
   pairMaps: PairMaps,
   budget: ApiBudget,
+  dbBudget: ApiBudget,
   outcome: RunOutcome,
   aFullSync: boolean,
   bFullSync: boolean,
@@ -655,8 +704,9 @@ async function reconcilePair(
     (knownEventA === undefined && pair.calendar_a_event_id ? 1 : 0) +
     (knownEventB === undefined && pair.calendar_b_event_id ? 1 : 0);
 
-  // Reserve 1 extra fetch for a potential write/delete operation in addition to reads.
-  if (!budget.canAfford(neededFetches + 1)) {
+  // Reserve 1 extra fetch for a potential write/delete operation in addition to reads,
+  // and 1 D1 query (plus finalize reserve) for potential pair state persistence.
+  if (!budget.canAfford(neededFetches + 1) || !dbBudget.canAfford(1 + DB_RESERVE_FOR_FINALIZE)) {
     outcome.partial = true;
     stats.deferred++;
     return;
@@ -694,7 +744,7 @@ async function reconcilePair(
         stats.skipped++;
         return;
       }
-      await recreateMissingSide(env, accessToken, config, pair, "b", eventA, stats, pairMaps, budget, "restored_from_deleted");
+      await recreateMissingSide(env, accessToken, config, pair, "b", eventA, stats, pairMaps, budget, dbBudget, "restored_from_deleted");
       return;
     }
     if (deletedA && !deletedB && eventB) {
@@ -702,7 +752,7 @@ async function reconcilePair(
         stats.skipped++;
         return;
       }
-      await recreateMissingSide(env, accessToken, config, pair, "a", eventB, stats, pairMaps, budget, "restored_from_deleted");
+      await recreateMissingSide(env, accessToken, config, pair, "a", eventB, stats, pairMaps, budget, dbBudget, "restored_from_deleted");
       return;
     }
     // Both sides were restored from trash: fall through to normal reconciliation and reactivate.
@@ -711,12 +761,12 @@ async function reconcilePair(
   // Handle pairs previously marked delete_recorded (ENABLE_DELETE_SYNC=false).
   if (pair.status === "delete_recorded") {
     if (deletedA && deletedB) {
-      await markPairDeleted(env, pair, pairMaps);
+      await markPairDeleted(env, pair, pairMaps, dbBudget);
       stats.recordedDeletes++;
       return;
     }
     if ((deletedA || deletedB) && !config.enableDeleteSync) {
-      await recordOneSidedDelete(env, pair, deletedA, deletedB, pairMaps);
+      await recordOneSidedDelete(env, pair, deletedA, deletedB, pairMaps, dbBudget);
       stats.skipped++;
       return;
     }
@@ -740,6 +790,7 @@ async function reconcilePair(
       stats,
       pairMaps,
       budget,
+      dbBudget,
       outcome
     );
     return;
@@ -752,7 +803,7 @@ async function reconcilePair(
 
   if (!changedA && !changedB) {
     if (pair.status !== "active") {
-      await updatePairSnapshot(env, pair, eventA!, eventB!, pairMaps);
+      await updatePairSnapshot(env, pair, eventA!, eventB!, pairMaps, dbBudget);
     }
     stats.skipped++;
     return;
@@ -774,7 +825,7 @@ async function reconcilePair(
         budget,
         eventB!.etag
       );
-      await updatePairSnapshot(env, pair, eventA!, updatedB, pairMaps);
+      await updatePairSnapshot(env, pair, eventA!, updatedB, pairMaps, dbBudget);
       stats.updatedB++;
       log("info", "event_updated", { pairId: pair.pair_id, source: "a", target: "b" });
     } else {
@@ -786,7 +837,7 @@ async function reconcilePair(
         budget,
         eventA!.etag
       );
-      await updatePairSnapshot(env, pair, updatedA, eventB!, pairMaps);
+      await updatePairSnapshot(env, pair, updatedA, eventB!, pairMaps, dbBudget);
       stats.updatedA++;
       log("info", "event_updated", { pairId: pair.pair_id, source: "b", target: "a" });
     }
@@ -816,6 +867,7 @@ async function recreateMissingSide(
   stats: SyncStats,
   pairMaps: PairMaps,
   budget: ApiBudget,
+  dbBudget: ApiBudget,
   reason: string
 ): Promise<void> {
   const targetCalendarId = recreateSide === "a" ? config.calendarAId : config.calendarBId;
@@ -835,7 +887,7 @@ async function recreateMissingSide(
   const eventA = recreateSide === "a" ? recreated : sourceEvent;
   const eventB = recreateSide === "b" ? recreated : sourceEvent;
   try {
-    await updatePairAfterRecreate(env, pair, recreateSide, eventA, eventB, pairMaps);
+    await updatePairAfterRecreate(env, pair, recreateSide, eventA, eventB, pairMaps, dbBudget);
   } catch (dbError) {
     await bestEffortRollbackCreatedEvent(accessToken, targetCalendarId, recreated.id, budget);
     throw dbError;
@@ -863,16 +915,17 @@ async function handleDeletes(
   stats: SyncStats,
   pairMaps: PairMaps,
   budget: ApiBudget,
+  dbBudget: ApiBudget,
   outcome: RunOutcome
 ): Promise<void> {
   if (deletedA && deletedB) {
-    await markPairDeleted(env, pair, pairMaps);
+    await markPairDeleted(env, pair, pairMaps, dbBudget);
     stats.recordedDeletes++;
     return;
   }
 
   if (!config.enableDeleteSync) {
-    await recordOneSidedDelete(env, pair, deletedA, deletedB, pairMaps);
+    await recordOneSidedDelete(env, pair, deletedA, deletedB, pairMaps, dbBudget);
     stats.recordedDeletes++;
     log("info", "delete_recorded_without_propagation", { pairId: pair.pair_id, deletedA, deletedB });
     return;
@@ -904,7 +957,7 @@ async function handleDeletes(
             return;
           }
           stats.conflicts++;
-          await recreateMissingSide(env, accessToken, config, pair, "a", eventB, stats, pairMaps, budget, "newer_update_over_delete");
+          await recreateMissingSide(env, accessToken, config, pair, "a", eventB, stats, pairMaps, budget, dbBudget, "newer_update_over_delete");
           return;
         }
       } else {
@@ -939,7 +992,7 @@ async function handleDeletes(
             return;
           }
           stats.conflicts++;
-          await recreateMissingSide(env, accessToken, config, pair, "b", eventA, stats, pairMaps, budget, "newer_update_over_delete");
+          await recreateMissingSide(env, accessToken, config, pair, "b", eventA, stats, pairMaps, budget, dbBudget, "newer_update_over_delete");
           return;
         }
       } else {
@@ -965,7 +1018,7 @@ async function handleDeletes(
       }
       throw error;
     }
-    await markPairDeleted(env, pair, pairMaps);
+    await markPairDeleted(env, pair, pairMaps, dbBudget);
     stats.deletedB++;
     return;
   }
@@ -987,13 +1040,13 @@ async function handleDeletes(
       }
       throw error;
     }
-    await markPairDeleted(env, pair, pairMaps);
+    await markPairDeleted(env, pair, pairMaps, dbBudget);
     stats.deletedA++;
     return;
   }
 
   if (eventA && eventB) {
-    await updatePairSnapshot(env, pair, eventA, eventB, pairMaps);
+    await updatePairSnapshot(env, pair, eventA, eventB, pairMaps, dbBudget);
   }
 }
 
@@ -1004,8 +1057,10 @@ async function listChangedEvents(
   range: { timeMin: string; timeMax: string },
   fullSyncIntervalMs: number,
   stats: SyncStats,
-  budget: ApiBudget
+  budget: ApiBudget,
+  dbBudget: ApiBudget
 ): Promise<{ events: CalendarEvent[]; nextSyncToken: string; fullSync: boolean }> {
+  dbBudget.consume();
   const state = await env.DB.prepare("SELECT sync_token, last_full_sync_at FROM sync_state WHERE calendar_id = ?")
     .bind(calendarId)
     .first<{ sync_token: string | null; last_full_sync_at: string | null }>();
@@ -1031,6 +1086,7 @@ async function listChangedEvents(
     } catch (error) {
       if (!(error instanceof GoogleApiError) || error.status !== 410) throw error;
       log("warn", "sync_token_expired_full_sync_fallback", { calendarId });
+      dbBudget.consume();
       await env.DB.prepare("UPDATE sync_state SET sync_token = NULL, updated_at = ? WHERE calendar_id = ?").bind(nowIso(), calendarId).run();
     }
   } else if (fullSyncDue) {
@@ -1313,7 +1369,8 @@ function isPreconditionOrRaceError(error: unknown): boolean {
   return error instanceof GoogleApiError && (error.status === 412 || error.status === 404 || error.status === 410);
 }
 
-async function getAccessToken(env: Env, budget?: ApiBudget): Promise<string> {
+async function getAccessToken(env: Env, budget?: ApiBudget, dbBudget?: ApiBudget): Promise<string> {
+  dbBudget?.consume();
   const token = await env.DB.prepare("SELECT access_token, refresh_token, expires_at FROM oauth_tokens WHERE id = ?")
     .bind(TOKEN_ROW_ID)
     .first<StoredToken>();
@@ -1332,7 +1389,7 @@ async function getAccessToken(env: Env, budget?: ApiBudget): Promise<string> {
     budget
   );
 
-  await saveToken(env, { ...refreshed, refresh_token: refreshed.refresh_token ?? token.refresh_token });
+  await saveToken(env, { ...refreshed, refresh_token: refreshed.refresh_token ?? token.refresh_token }, dbBudget);
   return refreshed.access_token;
 }
 
@@ -1352,8 +1409,9 @@ async function fetchToken(params: Record<string, string>, budget?: ApiBudget): P
   return response.json<GoogleTokenResponse>();
 }
 
-async function saveToken(env: Env, token: GoogleTokenResponse): Promise<void> {
+async function saveToken(env: Env, token: GoogleTokenResponse, dbBudget?: ApiBudget): Promise<void> {
   const expiresAt = Date.now() + token.expires_in * 1000;
+  dbBudget?.consume();
   await env.DB.prepare(
     `INSERT INTO oauth_tokens (id, access_token, refresh_token, expires_at, scope, token_type, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1367,9 +1425,8 @@ async function saveToken(env: Env, token: GoogleTokenResponse): Promise<void> {
   ).bind(TOKEN_ROW_ID, token.access_token, token.refresh_token ?? null, expiresAt, token.scope ?? null, token.token_type ?? null, nowIso()).run();
 }
 
-async function saveSyncToken(env: Env, calendarId: string, syncToken: string, fullSync: boolean): Promise<void> {
-  const now = nowIso();
-  await env.DB.prepare(
+function buildSaveSyncTokenStatement(env: Env, calendarId: string, syncToken: string, fullSync: boolean, now: string): D1PreparedStatement {
+  return env.DB.prepare(
     `INSERT INTO sync_state (calendar_id, sync_token, last_full_sync_at, last_incremental_sync_at, updated_at)
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(calendar_id) DO UPDATE SET
@@ -1377,13 +1434,34 @@ async function saveSyncToken(env: Env, calendarId: string, syncToken: string, fu
        last_full_sync_at = COALESCE(excluded.last_full_sync_at, sync_state.last_full_sync_at),
        last_incremental_sync_at = COALESCE(excluded.last_incremental_sync_at, sync_state.last_incremental_sync_at),
        updated_at = excluded.updated_at`
-  ).bind(calendarId, syncToken, fullSync ? now : null, fullSync ? null : now, now).run();
+  ).bind(calendarId, syncToken, fullSync ? now : null, fullSync ? null : now, now);
 }
 
-async function acquireLock(env: Env, owner: string): Promise<boolean> {
+async function finalizeSuccessfulRun(
+  env: Env,
+  runId: string,
+  config: ReturnType<typeof getConfig>,
+  aChanges: { nextSyncToken: string; fullSync: boolean },
+  bChanges: { nextSyncToken: string; fullSync: boolean },
+  stats: SyncStats,
+  dbBudget: ApiBudget
+): Promise<void> {
+  const now = nowIso();
+  dbBudget.consume();
+  await env.DB.batch([
+    buildSaveSyncTokenStatement(env, config.calendarAId, aChanges.nextSyncToken, aChanges.fullSync, now),
+    buildSaveSyncTokenStatement(env, config.calendarBId, bChanges.nextSyncToken, bChanges.fullSync, now),
+    env.DB.prepare("UPDATE sync_runs SET status = ?, finished_at = ?, message = ?, stats_json = ? WHERE id = ?")
+      .bind("success", now, "ok", JSON.stringify(stats), runId)
+  ]);
+}
+
+async function acquireLock(env: Env, owner: string, dbBudget?: ApiBudget): Promise<boolean> {
   const now = Date.now();
+  dbBudget?.consume();
   await env.DB.prepare("DELETE FROM sync_locks WHERE name = ? AND expires_at < ?").bind(LOCK_NAME, now).run();
   try {
+    dbBudget?.consume();
     await env.DB.prepare("INSERT INTO sync_locks (name, owner, expires_at) VALUES (?, ?, ?)")
       .bind(LOCK_NAME, owner, now + LOCK_TTL_MS)
       .run();
@@ -1397,14 +1475,16 @@ async function acquireLock(env: Env, owner: string): Promise<boolean> {
   }
 }
 
-async function releaseLock(env: Env, owner: string): Promise<void> {
+async function releaseLock(env: Env, owner: string, dbBudget?: ApiBudget): Promise<void> {
+  dbBudget?.consume();
   await env.DB.prepare("DELETE FROM sync_locks WHERE name = ? AND owner = ?").bind(LOCK_NAME, owner).run();
 }
 
 async function loadPairMapsForEvents(
   env: Env,
   aEvents: CalendarEvent[],
-  bEvents: CalendarEvent[]
+  bEvents: CalendarEvent[],
+  dbBudget: ApiBudget
 ): Promise<{ pairMaps: PairMaps; expandedCancelledPairs: EventPair[] }> {
   const maps: PairMaps = {
     byA: new Map(),
@@ -1415,47 +1495,64 @@ async function loadPairMapsForEvents(
   const aIds = [...new Set(aEvents.map((e) => e.id).filter(Boolean))];
   const bIds = [...new Set(bEvents.map((e) => e.id).filter(Boolean))];
 
+  const lookupStatements: D1PreparedStatement[] = [];
   for (let i = 0; i < aIds.length; i += D1_IN_CHUNK_SIZE) {
     const chunk = aIds.slice(i, i + D1_IN_CHUNK_SIZE);
     const placeholders = chunk.map(() => "?").join(", ");
-    const rows = await env.DB.prepare(`SELECT * FROM event_pairs WHERE calendar_a_event_id IN (${placeholders})`)
-      .bind(...chunk)
-      .all<EventPair>();
-    for (const pair of rows.results) addPairToMaps(maps, pair);
+    lookupStatements.push(
+      env.DB.prepare(`SELECT * FROM event_pairs WHERE calendar_a_event_id IN (${placeholders})`).bind(...chunk)
+    );
   }
 
   for (let i = 0; i < bIds.length; i += D1_IN_CHUNK_SIZE) {
     const chunk = bIds.slice(i, i + D1_IN_CHUNK_SIZE);
     const placeholders = chunk.map(() => "?").join(", ");
-    const rows = await env.DB.prepare(`SELECT * FROM event_pairs WHERE calendar_b_event_id IN (${placeholders})`)
-      .bind(...chunk)
-      .all<EventPair>();
-    for (const pair of rows.results) addPairToMaps(maps, pair);
+    lookupStatements.push(
+      env.DB.prepare(`SELECT * FROM event_pairs WHERE calendar_b_event_id IN (${placeholders})`).bind(...chunk)
+    );
+  }
+
+  for (let i = 0; i < lookupStatements.length; i += D1_BATCH_CHUNK_SIZE) {
+    const batchSlice = lookupStatements.slice(i, i + D1_BATCH_CHUNK_SIZE);
+    dbBudget.consume();
+    const results = await env.DB.batch<EventPair>(batchSlice);
+    for (const res of results) {
+      for (const pair of res.results) addPairToMaps(maps, pair);
+    }
   }
 
   // When a recurring master event is deleted, Google incremental sync with singleEvents=true
   // may return only the cancelled master ID without individual cancelled instance IDs (<masterId>_<time>).
   const expandedMap = new Map<string, EventPair>();
+  const prefixStatements: D1PreparedStatement[] = [];
 
   for (const event of aEvents) {
     if (event.status !== "cancelled" || !event.id || maps.byA.has(event.id)) continue;
-    const rows = await env.DB.prepare(
-      "SELECT * FROM event_pairs WHERE calendar_a_event_id LIKE ? ESCAPE '\\' AND status != 'deleted'"
-    ).bind(`${escapeLikePattern(event.id)}\\_%`).all<EventPair>();
-    for (const pair of rows.results) {
-      addPairToMaps(maps, pair);
-      expandedMap.set(pair.pair_id, pair);
-    }
+    prefixStatements.push(
+      env.DB.prepare(
+        "SELECT * FROM event_pairs WHERE calendar_a_event_id LIKE ? ESCAPE '\\' AND status != 'deleted'"
+      ).bind(`${escapeLikePattern(event.id)}\\_%`)
+    );
   }
 
   for (const event of bEvents) {
     if (event.status !== "cancelled" || !event.id || maps.byB.has(event.id)) continue;
-    const rows = await env.DB.prepare(
-      "SELECT * FROM event_pairs WHERE calendar_b_event_id LIKE ? ESCAPE '\\' AND status != 'deleted'"
-    ).bind(`${escapeLikePattern(event.id)}\\_%`).all<EventPair>();
-    for (const pair of rows.results) {
-      addPairToMaps(maps, pair);
-      expandedMap.set(pair.pair_id, pair);
+    prefixStatements.push(
+      env.DB.prepare(
+        "SELECT * FROM event_pairs WHERE calendar_b_event_id LIKE ? ESCAPE '\\' AND status != 'deleted'"
+      ).bind(`${escapeLikePattern(event.id)}\\_%`)
+    );
+  }
+
+  for (let i = 0; i < prefixStatements.length; i += D1_BATCH_CHUNK_SIZE) {
+    const batchSlice = prefixStatements.slice(i, i + D1_BATCH_CHUNK_SIZE);
+    dbBudget.consume();
+    const results = await env.DB.batch<EventPair>(batchSlice);
+    for (const res of results) {
+      for (const pair of res.results) {
+        addPairToMaps(maps, pair);
+        expandedMap.set(pair.pair_id, pair);
+      }
     }
   }
 
@@ -1490,8 +1587,9 @@ function eventMapById(events: CalendarEvent[]): Map<string, CalendarEvent> {
   return map;
 }
 
-async function markPairDeleted(env: Env, pair: EventPair, pairMaps: PairMaps): Promise<void> {
+async function markPairDeleted(env: Env, pair: EventPair, pairMaps: PairMaps, dbBudget: ApiBudget): Promise<void> {
   const now = nowIso();
+  dbBudget.consume();
   await env.DB.prepare(
     "UPDATE event_pairs SET status = 'deleted', deleted_a_at = COALESCE(deleted_a_at, ?), deleted_b_at = COALESCE(deleted_b_at, ?), last_seen_at = ?, updated_at = ? WHERE pair_id = ?"
   ).bind(now, now, now, now, pair.pair_id).run();
@@ -1510,9 +1608,11 @@ async function recordOneSidedDelete(
   pair: EventPair,
   deletedA: boolean,
   deletedB: boolean,
-  pairMaps: PairMaps
+  pairMaps: PairMaps,
+  dbBudget: ApiBudget
 ): Promise<void> {
   const now = nowIso();
+  dbBudget.consume();
   await env.DB.prepare(
     `UPDATE event_pairs
      SET status = ?, deleted_a_at = CASE WHEN ? THEN COALESCE(deleted_a_at, ?) ELSE deleted_a_at END,
@@ -1535,10 +1635,12 @@ async function updatePairSnapshot(
   pair: EventPair,
   eventA: CalendarEvent,
   eventB: CalendarEvent,
-  pairMaps: PairMaps
+  pairMaps: PairMaps,
+  dbBudget: ApiBudget
 ): Promise<void> {
   const now = nowIso();
   const [hashA, hashB] = await Promise.all([eventHash(eventA), eventHash(eventB)]);
+  dbBudget.consume();
   await env.DB.prepare(
     `UPDATE event_pairs
      SET last_synced_hash_a = ?, last_synced_hash_b = ?,
@@ -1577,13 +1679,15 @@ async function updatePairAfterRecreate(
   recreatedSide: Side,
   eventA: CalendarEvent,
   eventB: CalendarEvent,
-  pairMaps: PairMaps
+  pairMaps: PairMaps,
+  dbBudget: ApiBudget
 ): Promise<void> {
   const now = nowIso();
   const eventIdColumn = recreatedSide === "a" ? "calendar_a_event_id" : "calendar_b_event_id";
   const eventId = recreatedSide === "a" ? eventA.id : eventB.id;
   const [hashA, hashB] = await Promise.all([eventHash(eventA), eventHash(eventB)]);
 
+  dbBudget.consume();
   await env.DB.prepare(
     `UPDATE event_pairs
      SET ${eventIdColumn} = ?,
@@ -1621,14 +1725,17 @@ async function updatePairAfterRecreate(
   replacePairInMaps(pairMaps, pair, updated);
 }
 
-async function finishRun(env: Env, runId: string, status: string, message: string, stats: SyncStats): Promise<void> {
+async function finishRun(env: Env, runId: string, status: string, message: string, stats: SyncStats, dbBudget?: ApiBudget): Promise<void> {
+  dbBudget?.consume();
   await env.DB.prepare("UPDATE sync_runs SET status = ?, finished_at = ?, message = ?, stats_json = ? WHERE id = ?")
     .bind(status, nowIso(), message.slice(0, 1000), JSON.stringify(stats), runId)
     .run();
 }
 
-async function cleanupOldSyncRuns(env: Env): Promise<void> {
+async function cleanupOldSyncRuns(env: Env, dbBudget?: ApiBudget): Promise<void> {
+  if (dbBudget && !dbBudget.canAfford(2)) return;
   try {
+    dbBudget?.consume();
     await env.DB.prepare(
       `DELETE FROM sync_runs
        WHERE id NOT IN (SELECT id FROM sync_runs ORDER BY started_at DESC LIMIT ?)`
@@ -1657,6 +1764,7 @@ async function getStatus(env: Env): Promise<Record<string, unknown>> {
     },
     syncDays: config.syncDays,
     maxSubrequests: config.maxSubrequests,
+    maxDbQueries: config.maxDbQueries,
     enableDeleteSync: config.enableDeleteSync,
     oauthConfigured: Boolean(token),
     oauthToken: token ? { expires_at: token.expires_at, scope: token.scope, updated_at: token.updated_at } : null,
@@ -1783,6 +1891,11 @@ export function getConfig(env: Env) {
     throw new Error("invalid_max_subrequests");
   }
 
+  const rawMaxDbQueries = env.MAX_DB_QUERIES ? Number(env.MAX_DB_QUERIES) : DEFAULT_MAX_DB_QUERIES;
+  if (!Number.isFinite(rawMaxDbQueries) || rawMaxDbQueries < MIN_MAX_DB_QUERIES) {
+    throw new Error("invalid_max_db_queries");
+  }
+
   const rawFullSyncIntervalDays = env.FULL_SYNC_INTERVAL_DAYS !== undefined
     ? Number(env.FULL_SYNC_INTERVAL_DAYS)
     : DEFAULT_FULL_SYNC_INTERVAL_DAYS;
@@ -1795,6 +1908,7 @@ export function getConfig(env: Env) {
     calendarBId: env.CALENDAR_B_ID,
     syncDays,
     maxSubrequests: Math.floor(rawMaxSubrequests),
+    maxDbQueries: Math.floor(rawMaxDbQueries),
     fullSyncIntervalMs: rawFullSyncIntervalDays * 24 * 60 * 60 * 1000,
     enableDeleteSync: parseBoolean(env.ENABLE_DELETE_SYNC)
   };
