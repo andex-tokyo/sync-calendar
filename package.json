@@ -7,6 +7,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "build": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
     "db:migrations:local": "wrangler d1 migrations apply calendar_sync_db --local",
     "db:migrations:remote": "wrangler d1 migrations apply calendar_sync_db --remote"
   },

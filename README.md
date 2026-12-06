@@ -12,25 +12,30 @@
 ## 実装内容
 
 - A/B 2カレンダーの双方向同期
-- 今日から `SYNC_DAYS` 日先までを初回フル同期
-- 2回目以降はGoogle Calendar API v3の `syncToken` で増分同期
+- 今日（全タイムゾーンをカバーするためUTC前日0時）から `SYNC_DAYS` 日先までを同期ウィンドウとして初回フル同期
+- 2回目以降はGoogle Calendar API v3の `syncToken` で増分同期（新規作成は同期ウィンドウ内に制限）
 - `410 Gone` 時は `syncToken` を破棄してフル同期に復帰
 - D1にイベントペア、syncToken、OAuthトークン、ロック、実行履歴を保存
 - Cronと手動実行が重ならないようD1ロックを使用
-- Google APIの `429` / `5xx` をリトライ
-- 正常完了した場合だけ新しい `syncToken` を保存
+- Google APIの `429` / `403 (rateLimitExceeded / userRateLimitExceeded)` / `5xx` をリトライ
+- `If-Match` (ETag) により更新競合時の上書き消失を防止
+- サブリクエスト上限 (`MAX_SUBREQUESTS`) に達した場合は安全に途中終了し、次回実行で続きを処理
+- 個別イベントの恒久エラー (`400` / 非レート制限 `403`) は隔離して他イベントの同期を継続
+- 全件完了した場合だけ新しい `syncToken` を保存
 - 構造化JSONログを出力
-- `summary` / `description` / `location` / `start` / `end` / `status` を同期
+- `summary` / `description` / `location` / `start` / `end` / `status` を同期（終日⇔時間指定の変更にも対応）
 - `attendees` / `reminders` / `conferenceData` / `attachments` は同期対象外
+- 特殊イベントタイプ (`birthday`, `workingLocation`, `outOfOffice`, `focusTime` 等) および自身が辞退した招待予定は新規コピー対象外
 - 繰り返し予定は `singleEvents=true` で展開して扱う
-- 削除同期は `ENABLE_DELETE_SYNC=true` で有効。片側削除を相手側にも反映します
+- 削除同期は `ENABLE_DELETE_SYNC=true` で有効。片側削除を相手側にも反映し、ゴミ箱からの復元にも対応します
 
 ## ファイル構成
 
-- [src/index.ts](/Users/yuki/Desktop/codex/sync-calendar/src/index.ts): Worker本体
-- [wrangler.toml](/Users/yuki/Desktop/codex/sync-calendar/wrangler.toml): Worker / Cron / D1設定
-- [migrations/0001_initial.sql](/Users/yuki/Desktop/codex/sync-calendar/migrations/0001_initial.sql): D1 schema
-- [.dev.vars.example](/Users/yuki/Desktop/codex/sync-calendar/.dev.vars.example): ローカル環境変数サンプル
+- [src/index.ts](src/index.ts): Worker本体
+- [wrangler.toml](wrangler.toml): Worker / Cron / D1設定
+- [migrations/0001_initial.sql](migrations/0001_initial.sql): D1 schema
+- [.dev.vars.example](.dev.vars.example): ローカル環境変数サンプル
+- [tests/sync.test.ts](tests/sync.test.ts): 一貫性検証テスト
 
 ## Google Cloud Console 設定
 
@@ -55,7 +60,7 @@ npm install
 npx wrangler d1 create calendar_sync_db
 ```
 
-作成された `database_id` を [wrangler.toml](/Users/yuki/Desktop/codex/sync-calendar/wrangler.toml) の `database_id` に設定します。
+作成された `database_id` を [wrangler.toml](wrangler.toml) の `database_id` に設定します。
 
 ローカルDBにmigrationを適用:
 
@@ -83,6 +88,7 @@ CALENDAR_A_ID=tsuchida@andex.tokyo
 CALENDAR_B_ID=tsucchy.me@gmail.com
 SYNC_DAYS=365
 ENABLE_DELETE_SYNC=true
+MAX_SUBREQUESTS=40
 ```
 
 本番secret:
@@ -94,11 +100,13 @@ npx wrangler secret put GOOGLE_CLIENT_SECRET
 npx wrangler secret put OAUTH_REDIRECT_URI
 ```
 
-`CALENDAR_A_ID` / `CALENDAR_B_ID` / `SYNC_DAYS` / `ENABLE_DELETE_SYNC` は [wrangler.toml](/Users/yuki/Desktop/codex/sync-calendar/wrangler.toml) の `[vars]` に入っています。
+`CALENDAR_A_ID` / `CALENDAR_B_ID` / `SYNC_DAYS` / `ENABLE_DELETE_SYNC` / `MAX_SUBREQUESTS` は [wrangler.toml](wrangler.toml) の `[vars]` に入っています。Cloudflare Workers の Paid プランで1回の処理件数を増やしたい場合は `MAX_SUBREQUESTS` を調整できます（Free プランの上限は 50）。
 
-## ローカル起動
+## ローカル起動・テスト
 
 ```bash
+npm run build
+npm test
 npm run dev
 ```
 
@@ -125,7 +133,7 @@ curl -X POST http://localhost:8787/sync \
   -H "Authorization: Bearer <ADMIN_TOKEN>"
 ```
 
-初回は `timeMin` / `timeMax` 付きのフル同期を行い、成功後に各カレンダーの `syncToken` を保存します。
+初回は `timeMin` / `timeMax` 付きのフル同期を行い、全件完了後に各カレンダーの `syncToken` を保存します。件数が `MAX_SUBREQUESTS` を超える場合は `partial: true` で安全に途中終了するため、`partial: false` になるまで再実行（または Cron に任せる）してください。
 
 ## 手動同期
 
@@ -136,7 +144,7 @@ curl -X POST https://<your-worker-domain>/sync \
 
 ## Cron同期
 
-[wrangler.toml](/Users/yuki/Desktop/codex/sync-calendar/wrangler.toml) では15分ごとのCronを設定しています。
+[wrangler.toml](wrangler.toml) では15分ごとのCronを設定しています。
 
 ```toml
 [triggers]
@@ -178,7 +186,7 @@ npx wrangler d1 execute calendar_sync_db --local --command "SELECT pair_id, cale
 
 ## 注意点
 
-- 既存の同一予定をA/B両方に手作業で作っている場合、初回同期では同一性を推測せず、それぞれを別予定として反対側へコピーします。
+- 既存の同一予定（`summary` / `description` / `location` / `start` / `end` / `status` が一致するもの）が同期ウィンドウ内のA/B両方にある場合は、重複コピーを避けるため自動でペアリングします。
 - 繰り返し予定は展開インスタンス単位で扱います。v1では繰り返しルール自体の完全同期は行いません。
 - 参加者、通知、会議URL、添付ファイルは意図的に同期しません。
 - `ENABLE_DELETE_SYNC=true` では片側削除を相手側にも反映します。重要予定の削除前は意図したカレンダーを操作しているか確認してください。
