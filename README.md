@@ -145,11 +145,11 @@ curl -X POST https://<your-worker-domain>/sync \
 
 ## Cron同期
 
-[wrangler.toml](wrangler.toml) では15分ごとのCronを設定しています。
+[wrangler.toml](wrangler.toml) では5分ごとのCronを設定しています。
 
 ```toml
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/5 * * * *"]
 ```
 
 デプロイ:

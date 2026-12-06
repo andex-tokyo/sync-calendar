@@ -4,7 +4,7 @@ compatibility_date = "2026-05-20"
 account_id = "5d9c68bca6f685d588240bfb6bc7ec79"
 
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/5 * * * *"]
 
 [observability]
 enabled = true
