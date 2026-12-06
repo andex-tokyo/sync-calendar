@@ -9,6 +9,7 @@ export interface Env {
   SYNC_DAYS: string;
   ENABLE_DELETE_SYNC: string;
   MAX_SUBREQUESTS?: string;
+  FULL_SYNC_INTERVAL_DAYS?: string;
 }
 
 export type Side = "a" | "b";
@@ -138,6 +139,10 @@ const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const DEFAULT_SYNC_DAYS = 60;
 const DEFAULT_MAX_SUBREQUESTS = 40;
 const MIN_MAX_SUBREQUESTS = 10;
+const DEFAULT_FULL_SYNC_INTERVAL_DAYS = 7;
+const MAX_RETRY_AFTER_MS = 15 * 1000;
+const D1_IN_CHUNK_SIZE = 80;
+const MAX_SYNC_RUNS_TO_KEEP = 200;
 
 const jsonHeaders = {
   "content-type": "application/json; charset=utf-8"
@@ -245,8 +250,8 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
     const range = syncRange(config.syncDays);
 
     const [aChanges, bChanges] = await Promise.all([
-      listChangedEvents(env, accessToken, config.calendarAId, range, stats, budget),
-      listChangedEvents(env, accessToken, config.calendarBId, range, stats, budget)
+      listChangedEvents(env, accessToken, config.calendarAId, range, config.fullSyncIntervalMs, stats, budget),
+      listChangedEvents(env, accessToken, config.calendarBId, range, config.fullSyncIntervalMs, stats, budget)
     ]);
 
     const eventMapA = eventMapById(aChanges.events);
@@ -254,7 +259,8 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
     const uniqueAEvents = [...eventMapA.values()];
     const uniqueBEvents = [...eventMapB.values()];
 
-    const pairMaps = await loadPairMaps(env);
+    const { pairMaps, expandedCancelledPairs } = await loadPairMapsForEvents(env, uniqueAEvents, uniqueBEvents);
+    const expandedCancelledPairIds = new Set(expandedCancelledPairs.map((pair) => pair.pair_id));
     const newlyPairedIds = await pairExistingMatchingEvents(
       env,
       uniqueAEvents,
@@ -271,6 +277,7 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
       range,
       uniqueAEvents,
       uniqueBEvents,
+      expandedCancelledPairs,
       stats,
       pairMaps,
       newlyPairedIds,
@@ -295,6 +302,9 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
         pairMaps,
         budget,
         outcome,
+        aChanges.fullSync,
+        bChanges.fullSync,
+        expandedCancelledPairIds.has(pair.pair_id),
         knownEventA,
         knownEventB
       );
@@ -311,6 +321,7 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
     await saveSyncToken(env, config.calendarBId, bChanges.nextSyncToken, bChanges.fullSync);
 
     await finishRun(env, runId, "success", "ok", stats);
+    await cleanupOldSyncRuns(env);
     log("info", "sync_completed", { runId, triggerType, stats, subrequestsUsed: budget.used });
     return { ok: true, partial: false, message: "ok", stats };
   } catch (error) {
@@ -329,6 +340,7 @@ async function collectTouchedPairs(
   range: { timeMin: string; timeMax: string },
   aEvents: CalendarEvent[],
   bEvents: CalendarEvent[],
+  expandedCancelledPairs: EventPair[],
   stats: SyncStats,
   pairMaps: PairMaps,
   newlyPairedIds: Set<string>,
@@ -369,6 +381,12 @@ async function collectTouchedPairs(
       outcome
     );
     if (pair) pairs.set(pair.pair_id, pair);
+  }
+
+  for (const pair of expandedCancelledPairs) {
+    if (!newlyPairedIds.has(pair.pair_id)) {
+      pairs.set(pair.pair_id, pair);
+    }
   }
 
   return [...pairs.values()];
@@ -518,14 +536,19 @@ async function findOrCreatePairForChangedEvent(
     deleted_b_at: null
   };
 
-  await env.DB.prepare(
-    `INSERT INTO event_pairs (
-      pair_id, calendar_a_event_id, calendar_b_event_id,
-      last_synced_hash_a, last_synced_hash_b,
-      last_synced_updated_a, last_synced_updated_b,
-      status, last_seen_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
-  ).bind(pairId, aId, bId, hashA, hashB, updatedA, updatedB, now, now).run();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO event_pairs (
+        pair_id, calendar_a_event_id, calendar_b_event_id,
+        last_synced_hash_a, last_synced_hash_b,
+        last_synced_updated_a, last_synced_updated_b,
+        status, last_seen_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
+    ).bind(pairId, aId, bId, hashA, hashB, updatedA, updatedB, now, now).run();
+  } catch (dbError) {
+    await bestEffortRollbackCreatedEvent(accessToken, toCalendar, copied.id, budget);
+    throw dbError;
+  }
 
   if (side === "a") stats.createdB++;
   else stats.createdA++;
@@ -544,34 +567,88 @@ async function reconcilePair(
   pairMaps: PairMaps,
   budget: ApiBudget,
   outcome: RunOutcome,
+  aFullSync: boolean,
+  bFullSync: boolean,
+  forceVerify: boolean,
   knownEventA?: CalendarEvent | null,
   knownEventB?: CalendarEvent | null
 ): Promise<void> {
-  // Fast-path: both sides are already known from the change list and nothing changed on an active pair.
-  if (
-    pair.status === "active" &&
-    knownEventA &&
-    knownEventB &&
-    knownEventA.status !== "cancelled" &&
-    knownEventB.status !== "cancelled"
-  ) {
-    const [hashA, hashB] = await Promise.all([eventHash(knownEventA), eventHash(knownEventB)]);
-    if (hashA === pair.last_synced_hash_a && hashB === pair.last_synced_hash_b) {
-      stats.skipped++;
-      return;
+  if (!forceVerify) {
+    // Fast-path 1: both sides are known from the change list and nothing changed on an active pair.
+    if (
+      pair.status === "active" &&
+      knownEventA &&
+      knownEventB &&
+      knownEventA.status !== "cancelled" &&
+      knownEventB.status !== "cancelled" &&
+      !isSelfDeclined(knownEventA) &&
+      !isSelfDeclined(knownEventB)
+    ) {
+      const [hashA, hashB] = await Promise.all([eventHash(knownEventA), eventHash(knownEventB)]);
+      if (hashA === pair.last_synced_hash_a && hashB === pair.last_synced_hash_b) {
+        stats.skipped++;
+        return;
+      }
     }
-  }
 
-  // Fast-path: already deleted pair receiving cancelled echoes on both sides.
-  if (
-    pair.status === "deleted" &&
-    knownEventA !== undefined &&
-    knownEventB !== undefined &&
-    (!knownEventA || knownEventA.status === "cancelled") &&
-    (!knownEventB || knownEventB.status === "cancelled")
-  ) {
-    stats.skipped++;
-    return;
+    // Fast-path 2: only one side appeared in the change list with no syncable field change,
+    // and the other calendar ran incremental sync (so any change/delete there would have been returned).
+    // Prevents permanent livelock when one calendar falls back to full sync (410) or receives bulk metadata-only updates.
+    if (
+      pair.status === "active" &&
+      knownEventA &&
+      knownEventB === undefined &&
+      !bFullSync &&
+      knownEventA.status !== "cancelled" &&
+      !isSelfDeclined(knownEventA)
+    ) {
+      const hashA = await eventHash(knownEventA);
+      if (hashA === pair.last_synced_hash_a) {
+        stats.skipped++;
+        return;
+      }
+    }
+    if (
+      pair.status === "active" &&
+      knownEventB &&
+      knownEventA === undefined &&
+      !aFullSync &&
+      knownEventB.status !== "cancelled" &&
+      !isSelfDeclined(knownEventB)
+    ) {
+      const hashB = await eventHash(knownEventB);
+      if (hashB === pair.last_synced_hash_b) {
+        stats.skipped++;
+        return;
+      }
+    }
+
+    // Fast-path 3: already deleted pair receiving cancelled/declined echoes on one or both sides.
+    if (pair.status === "deleted") {
+      const knownInactiveA = knownEventA !== undefined && (!knownEventA || knownEventA.status === "cancelled" || isSelfDeclined(knownEventA));
+      const knownInactiveB = knownEventB !== undefined && (!knownEventB || knownEventB.status === "cancelled" || isSelfDeclined(knownEventB));
+      if (
+        (knownInactiveA && knownInactiveB) ||
+        (knownInactiveA && knownEventB === undefined) ||
+        (knownInactiveB && knownEventA === undefined)
+      ) {
+        stats.skipped++;
+        return;
+      }
+    }
+
+    // Fast-path 4: delete_recorded pair with delete sync disabled receiving an echo on the already-recorded deleted side.
+    if (pair.status === "delete_recorded" && !config.enableDeleteSync) {
+      const knownInactiveA = knownEventA !== undefined && (!knownEventA || knownEventA.status === "cancelled" || isSelfDeclined(knownEventA));
+      const knownInactiveB = knownEventB !== undefined && (!knownEventB || knownEventB.status === "cancelled" || isSelfDeclined(knownEventB));
+      if (
+        (knownInactiveA && knownEventB === undefined && pair.deleted_a_at !== null && !bFullSync) ||
+        (knownInactiveB && knownEventA === undefined && pair.deleted_b_at !== null && !aFullSync)
+      ) {
+        stats.skipped++;
+        return;
+      }
+    }
   }
 
   const neededFetches =
@@ -601,10 +678,12 @@ async function reconcilePair(
         : Promise.resolve(null)
   ]);
 
-  const deletedA = !eventA || eventA.status === "cancelled";
-  const deletedB = !eventB || eventB.status === "cancelled";
+  const declinedA = Boolean(eventA && eventA.status !== "cancelled" && isSelfDeclined(eventA));
+  const declinedB = Boolean(eventB && eventB.status !== "cancelled" && isSelfDeclined(eventB));
+  const deletedA = !eventA || eventA.status === "cancelled" || declinedA;
+  const deletedB = !eventB || eventB.status === "cancelled" || declinedB;
 
-  // Handle pairs previously marked deleted (e.g. restored from Google Calendar trash).
+  // Handle pairs previously marked deleted (e.g. restored from Google Calendar trash or re-accepted invite).
   if (pair.status === "deleted") {
     if (deletedA && deletedB) {
       stats.skipped++;
@@ -654,23 +733,26 @@ async function reconcilePair(
       eventB,
       deletedA,
       deletedB,
+      declinedA,
+      declinedB,
       fetchedA,
       fetchedB,
       stats,
       pairMaps,
-      budget
+      budget,
+      outcome
     );
     return;
   }
 
-  const hashA = await eventHash(eventA);
-  const hashB = await eventHash(eventB);
+  const hashA = await eventHash(eventA!);
+  const hashB = await eventHash(eventB!);
   const changedA = hashA !== pair.last_synced_hash_a;
   const changedB = hashB !== pair.last_synced_hash_b;
 
   if (!changedA && !changedB) {
     if (pair.status !== "active") {
-      await updatePairSnapshot(env, pair, eventA, eventB, pairMaps);
+      await updatePairSnapshot(env, pair, eventA!, eventB!, pairMaps);
     }
     stats.skipped++;
     return;
@@ -679,7 +761,7 @@ async function reconcilePair(
   if (changedA && changedB) stats.conflicts++;
 
   const winner: Side = changedA && changedB
-    ? compareUpdated(eventA.updated, eventB.updated) >= 0 ? "a" : "b"
+    ? compareUpdated(eventA!.updated, eventB!.updated) >= 0 ? "a" : "b"
     : changedA ? "a" : "b";
 
   try {
@@ -688,11 +770,11 @@ async function reconcilePair(
         accessToken,
         config.calendarBId,
         pair.calendar_b_event_id!,
-        toWritableEvent(eventA, true),
+        toWritableEvent(eventA!, true),
         budget,
-        eventB.etag
+        eventB!.etag
       );
-      await updatePairSnapshot(env, pair, eventA, updatedB, pairMaps);
+      await updatePairSnapshot(env, pair, eventA!, updatedB, pairMaps);
       stats.updatedB++;
       log("info", "event_updated", { pairId: pair.pair_id, source: "a", target: "b" });
     } else {
@@ -700,11 +782,11 @@ async function reconcilePair(
         accessToken,
         config.calendarAId,
         pair.calendar_a_event_id!,
-        toWritableEvent(eventB, true),
+        toWritableEvent(eventB!, true),
         budget,
-        eventA.etag
+        eventA!.etag
       );
-      await updatePairSnapshot(env, pair, updatedA, eventB, pairMaps);
+      await updatePairSnapshot(env, pair, updatedA, eventB!, pairMaps);
       stats.updatedA++;
       log("info", "event_updated", { pairId: pair.pair_id, source: "b", target: "a" });
     }
@@ -752,7 +834,12 @@ async function recreateMissingSide(
 
   const eventA = recreateSide === "a" ? recreated : sourceEvent;
   const eventB = recreateSide === "b" ? recreated : sourceEvent;
-  await updatePairAfterRecreate(env, pair, recreateSide, eventA, eventB, pairMaps);
+  try {
+    await updatePairAfterRecreate(env, pair, recreateSide, eventA, eventB, pairMaps);
+  } catch (dbError) {
+    await bestEffortRollbackCreatedEvent(accessToken, targetCalendarId, recreated.id, budget);
+    throw dbError;
+  }
 
   if (recreateSide === "a") stats.createdA++;
   else stats.createdB++;
@@ -769,11 +856,14 @@ async function handleDeletes(
   eventB: CalendarEvent | null,
   deletedA: boolean,
   deletedB: boolean,
+  declinedA: boolean,
+  declinedB: boolean,
   fetchedA: boolean,
   fetchedB: boolean,
   stats: SyncStats,
   pairMaps: PairMaps,
-  budget: ApiBudget
+  budget: ApiBudget,
+  outcome: RunOutcome
 ): Promise<void> {
   if (deletedA && deletedB) {
     await markPairDeleted(env, pair, pairMaps);
@@ -788,16 +878,31 @@ async function handleDeletes(
     return;
   }
 
-  if (deletedA && !deletedB && eventB) {
+  if (deletedA && !declinedA && !deletedB && eventB) {
     const changedB = (await eventHash(eventB)) !== pair.last_synced_hash_b;
     if (changedB) {
       let resolvedEventA = eventA;
-      if (!hasValidTimestamp(resolvedEventA?.updated) && !fetchedA && pair.calendar_a_event_id && budget.canAfford(2)) {
+      if (!hasValidTimestamp(resolvedEventA?.updated) && !fetchedA && pair.calendar_a_event_id) {
+        if (!budget.canAfford(2)) {
+          outcome.partial = true;
+          stats.deferred++;
+          return;
+        }
         resolvedEventA = await getEventOrNull(accessToken, config.calendarAId, pair.calendar_a_event_id, budget);
       }
 
-      if (hasValidTimestamp(resolvedEventA?.updated) && hasValidTimestamp(eventB.updated)) {
-        if (compareUpdated(resolvedEventA!.updated, eventB.updated) < 0) {
+      const deleteTimestampA = hasValidTimestamp(resolvedEventA?.updated)
+        ? resolvedEventA.updated
+        : pair.status === "delete_recorded" && hasValidTimestamp(pair.deleted_a_at)
+          ? pair.deleted_a_at
+          : null;
+
+      if (deleteTimestampA && hasValidTimestamp(eventB.updated)) {
+        if (compareUpdated(deleteTimestampA, eventB.updated) < 0) {
+          if (!shouldSyncEvent(eventB)) {
+            stats.skipped++;
+            return;
+          }
           stats.conflicts++;
           await recreateMissingSide(env, accessToken, config, pair, "a", eventB, stats, pairMaps, budget, "newer_update_over_delete");
           return;
@@ -808,16 +913,31 @@ async function handleDeletes(
     }
   }
 
-  if (deletedB && !deletedA && eventA) {
+  if (deletedB && !declinedB && !deletedA && eventA) {
     const changedA = (await eventHash(eventA)) !== pair.last_synced_hash_a;
     if (changedA) {
       let resolvedEventB = eventB;
-      if (!hasValidTimestamp(resolvedEventB?.updated) && !fetchedB && pair.calendar_b_event_id && budget.canAfford(2)) {
+      if (!hasValidTimestamp(resolvedEventB?.updated) && !fetchedB && pair.calendar_b_event_id) {
+        if (!budget.canAfford(2)) {
+          outcome.partial = true;
+          stats.deferred++;
+          return;
+        }
         resolvedEventB = await getEventOrNull(accessToken, config.calendarBId, pair.calendar_b_event_id, budget);
       }
 
-      if (hasValidTimestamp(resolvedEventB?.updated) && hasValidTimestamp(eventA.updated)) {
-        if (compareUpdated(resolvedEventB!.updated, eventA.updated) < 0) {
+      const deleteTimestampB = hasValidTimestamp(resolvedEventB?.updated)
+        ? resolvedEventB.updated
+        : pair.status === "delete_recorded" && hasValidTimestamp(pair.deleted_b_at)
+          ? pair.deleted_b_at
+          : null;
+
+      if (deleteTimestampB && hasValidTimestamp(eventA.updated)) {
+        if (compareUpdated(deleteTimestampB, eventA.updated) < 0) {
+          if (!shouldSyncEvent(eventA)) {
+            stats.skipped++;
+            return;
+          }
           stats.conflicts++;
           await recreateMissingSide(env, accessToken, config, pair, "b", eventA, stats, pairMaps, budget, "newer_update_over_delete");
           return;
@@ -830,8 +950,14 @@ async function handleDeletes(
 
   if (deletedA && pair.calendar_b_event_id) {
     try {
-      await deleteEvent(accessToken, config.calendarBId, pair.calendar_b_event_id, budget);
+      await deleteEvent(accessToken, config.calendarBId, pair.calendar_b_event_id, budget, eventB?.etag);
     } catch (error) {
+      if (error instanceof GoogleApiError && error.status === 412) {
+        outcome.retryableFailure = true;
+        stats.conflicts++;
+        log("warn", "event_delete_precondition_conflict", { pairId: pair.pair_id, target: "b", error: errorMessage(error) });
+        return;
+      }
       if (isPermanentEventError(error)) {
         stats.errors++;
         log("error", "event_delete_permanent_error", { pairId: pair.pair_id, target: "b", error: errorMessage(error) });
@@ -846,8 +972,14 @@ async function handleDeletes(
 
   if (deletedB && pair.calendar_a_event_id) {
     try {
-      await deleteEvent(accessToken, config.calendarAId, pair.calendar_a_event_id, budget);
+      await deleteEvent(accessToken, config.calendarAId, pair.calendar_a_event_id, budget, eventA?.etag);
     } catch (error) {
+      if (error instanceof GoogleApiError && error.status === 412) {
+        outcome.retryableFailure = true;
+        stats.conflicts++;
+        log("warn", "event_delete_precondition_conflict", { pairId: pair.pair_id, target: "a", error: errorMessage(error) });
+        return;
+      }
       if (isPermanentEventError(error)) {
         stats.errors++;
         log("error", "event_delete_permanent_error", { pairId: pair.pair_id, target: "a", error: errorMessage(error) });
@@ -870,11 +1002,21 @@ async function listChangedEvents(
   accessToken: string,
   calendarId: string,
   range: { timeMin: string; timeMax: string },
+  fullSyncIntervalMs: number,
   stats: SyncStats,
   budget: ApiBudget
 ): Promise<{ events: CalendarEvent[]; nextSyncToken: string; fullSync: boolean }> {
-  const state = await env.DB.prepare("SELECT sync_token FROM sync_state WHERE calendar_id = ?").bind(calendarId).first<{ sync_token: string | null }>();
-  const attemptIncremental = Boolean(state?.sync_token);
+  const state = await env.DB.prepare("SELECT sync_token, last_full_sync_at FROM sync_state WHERE calendar_id = ?")
+    .bind(calendarId)
+    .first<{ sync_token: string | null; last_full_sync_at: string | null }>();
+
+  const fullSyncDue = Boolean(
+    fullSyncIntervalMs > 0 &&
+    state?.last_full_sync_at &&
+    hasValidTimestamp(state.last_full_sync_at) &&
+    Date.now() - Date.parse(state.last_full_sync_at) >= fullSyncIntervalMs
+  );
+  const attemptIncremental = Boolean(state?.sync_token) && !fullSyncDue;
 
   if (attemptIncremental) {
     try {
@@ -891,6 +1033,8 @@ async function listChangedEvents(
       log("warn", "sync_token_expired_full_sync_fallback", { calendarId });
       await env.DB.prepare("UPDATE sync_state SET sync_token = NULL, updated_at = ? WHERE calendar_id = ?").bind(nowIso(), calendarId).run();
     }
+  } else if (fullSyncDue) {
+    log("info", "periodic_full_sync_triggered", { calendarId, lastFullSyncAt: state?.last_full_sync_at });
   }
 
   try {
@@ -926,6 +1070,9 @@ async function listAllEvents(
   let nextSyncToken: string | undefined;
 
   do {
+    if (pageToken && !budget.canAfford(1)) {
+      throw new Error(`subrequest_budget_exceeded_during_list:${calendarId}:events=${events.length}`);
+    }
     const url = new URL(`${GOOGLE_CALENDAR_BASE}/calendars/${encodeURIComponent(calendarId)}/events`);
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
     if (pageToken) url.searchParams.set("pageToken", pageToken);
@@ -1006,14 +1153,19 @@ async function deleteEvent(
   accessToken: string,
   calendarId: string,
   eventId: string,
-  budget: ApiBudget
+  budget: ApiBudget,
+  expectedEtag?: string
 ): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (expectedEtag) headers["if-match"] = expectedEtag;
+
   try {
     await googleFetch<unknown>(
       accessToken,
       `${GOOGLE_CALENDAR_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`,
       {
-        method: "DELETE"
+        method: "DELETE",
+        headers
       },
       budget
     );
@@ -1023,6 +1175,24 @@ async function deleteEvent(
       return;
     }
     throw error;
+  }
+}
+
+async function bestEffortRollbackCreatedEvent(
+  accessToken: string,
+  calendarId: string,
+  eventId: string,
+  budget: ApiBudget
+): Promise<void> {
+  if (!budget.canAfford(1)) {
+    log("warn", "rollback_skipped_no_budget", { calendarId, eventId });
+    return;
+  }
+  try {
+    await deleteEvent(accessToken, calendarId, eventId, budget);
+    log("warn", "rolled_back_orphan_created_event", { calendarId, eventId });
+  } catch (rollbackError) {
+    log("error", "rollback_created_event_failed", { calendarId, eventId, error: errorMessage(rollbackError) });
   }
 }
 
@@ -1079,16 +1249,22 @@ async function fetchWithRetry(
 
       lastResponse = response;
       if (attempt < maxAttempts) {
-        const retryAfter = Number(response.headers.get("retry-after"));
-        const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
-          ? retryAfter * 1000
-          : Math.min(1000 * 2 ** (attempt - 1), 8000);
+        if (budget && !budget.canAfford(1)) {
+          log("warn", "google_api_retry_stopped_budget_exhausted", { url: safeUrl(url), status: response.status, attempt });
+          break;
+        }
+        const waitMs = parseRetryAfterMs(response.headers.get("retry-after"))
+          ?? Math.min(1000 * 2 ** (attempt - 1), 8000);
         log("warn", "google_api_retry", { url: safeUrl(url), status: response.status, attempt, waitMs });
         await sleep(waitMs);
       }
     } catch (error) {
       lastError = error;
       if (attempt < maxAttempts) {
+        if (budget && !budget.canAfford(1)) {
+          log("warn", "google_api_network_retry_stopped_budget_exhausted", { url: safeUrl(url), error: errorMessage(error), attempt });
+          break;
+        }
         const waitMs = Math.min(1000 * 2 ** (attempt - 1), 8000);
         log("warn", "google_api_network_retry", { url: safeUrl(url), error: errorMessage(error), attempt, waitMs });
         await sleep(waitMs);
@@ -1100,6 +1276,24 @@ async function fetchWithRetry(
   throw lastError;
 }
 
+export function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds)) {
+    if (seconds <= 0) return null;
+    return Math.min(Math.round(seconds * 1000), MAX_RETRY_AFTER_MS);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const diff = dateMs - Date.now();
+    if (diff <= 0) return null;
+    return Math.min(diff, MAX_RETRY_AFTER_MS);
+  }
+  return null;
+}
+
 export function isRetryableGoogleError(status: number, body: string): boolean {
   if ([429, 500, 502, 503, 504].includes(status)) return true;
   if (status === 403 && /rateLimitExceeded|userRateLimitExceeded/i.test(body)) return true;
@@ -1109,8 +1303,8 @@ export function isRetryableGoogleError(status: number, body: string): boolean {
 export function isPermanentEventError(error: unknown): boolean {
   if (!(error instanceof GoogleApiError)) return false;
   if (error.status === 400) return true;
-  if (error.status === 403 && !/rateLimitExceeded|userRateLimitExceeded|quotaExceeded/i.test(error.body)) {
-    return true;
+  if (error.status === 403) {
+    return /forbiddenForNonOrganizer|cannotChangeOrganizerOfInstance|cannotModifyAttendee|shared properties can only be changed by the organizer/i.test(error.body);
   }
   return false;
 }
@@ -1207,16 +1401,69 @@ async function releaseLock(env: Env, owner: string): Promise<void> {
   await env.DB.prepare("DELETE FROM sync_locks WHERE name = ? AND owner = ?").bind(LOCK_NAME, owner).run();
 }
 
-async function loadPairMaps(env: Env): Promise<PairMaps> {
-  const rows = await env.DB.prepare("SELECT * FROM event_pairs").all<EventPair>();
+async function loadPairMapsForEvents(
+  env: Env,
+  aEvents: CalendarEvent[],
+  bEvents: CalendarEvent[]
+): Promise<{ pairMaps: PairMaps; expandedCancelledPairs: EventPair[] }> {
   const maps: PairMaps = {
     byA: new Map(),
     byB: new Map(),
     byId: new Map()
   };
 
-  for (const pair of rows.results) addPairToMaps(maps, pair);
-  return maps;
+  const aIds = [...new Set(aEvents.map((e) => e.id).filter(Boolean))];
+  const bIds = [...new Set(bEvents.map((e) => e.id).filter(Boolean))];
+
+  for (let i = 0; i < aIds.length; i += D1_IN_CHUNK_SIZE) {
+    const chunk = aIds.slice(i, i + D1_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await env.DB.prepare(`SELECT * FROM event_pairs WHERE calendar_a_event_id IN (${placeholders})`)
+      .bind(...chunk)
+      .all<EventPair>();
+    for (const pair of rows.results) addPairToMaps(maps, pair);
+  }
+
+  for (let i = 0; i < bIds.length; i += D1_IN_CHUNK_SIZE) {
+    const chunk = bIds.slice(i, i + D1_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await env.DB.prepare(`SELECT * FROM event_pairs WHERE calendar_b_event_id IN (${placeholders})`)
+      .bind(...chunk)
+      .all<EventPair>();
+    for (const pair of rows.results) addPairToMaps(maps, pair);
+  }
+
+  // When a recurring master event is deleted, Google incremental sync with singleEvents=true
+  // may return only the cancelled master ID without individual cancelled instance IDs (<masterId>_<time>).
+  const expandedMap = new Map<string, EventPair>();
+
+  for (const event of aEvents) {
+    if (event.status !== "cancelled" || !event.id || maps.byA.has(event.id)) continue;
+    const rows = await env.DB.prepare(
+      "SELECT * FROM event_pairs WHERE calendar_a_event_id LIKE ? ESCAPE '\\' AND status != 'deleted'"
+    ).bind(`${escapeLikePattern(event.id)}\\_%`).all<EventPair>();
+    for (const pair of rows.results) {
+      addPairToMaps(maps, pair);
+      expandedMap.set(pair.pair_id, pair);
+    }
+  }
+
+  for (const event of bEvents) {
+    if (event.status !== "cancelled" || !event.id || maps.byB.has(event.id)) continue;
+    const rows = await env.DB.prepare(
+      "SELECT * FROM event_pairs WHERE calendar_b_event_id LIKE ? ESCAPE '\\' AND status != 'deleted'"
+    ).bind(`${escapeLikePattern(event.id)}\\_%`).all<EventPair>();
+    for (const pair of rows.results) {
+      addPairToMaps(maps, pair);
+      expandedMap.set(pair.pair_id, pair);
+    }
+  }
+
+  return { pairMaps: maps, expandedCancelledPairs: [...expandedMap.values()] };
+}
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
 }
 
 function addPairToMaps(maps: PairMaps, pair: EventPair): void {
@@ -1380,6 +1627,17 @@ async function finishRun(env: Env, runId: string, status: string, message: strin
     .run();
 }
 
+async function cleanupOldSyncRuns(env: Env): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `DELETE FROM sync_runs
+       WHERE id NOT IN (SELECT id FROM sync_runs ORDER BY started_at DESC LIMIT ?)`
+    ).bind(MAX_SYNC_RUNS_TO_KEEP).run();
+  } catch (error) {
+    log("warn", "sync_runs_cleanup_failed", { error: errorMessage(error) });
+  }
+}
+
 async function getStatus(env: Env): Promise<Record<string, unknown>> {
   const [states, lock, runs, counts, token] = await Promise.all([
     env.DB.prepare("SELECT * FROM sync_state ORDER BY calendar_id").all(),
@@ -1409,12 +1667,16 @@ async function getStatus(env: Env): Promise<Record<string, unknown>> {
   };
 }
 
+export function isSelfDeclined(event: CalendarEvent): boolean {
+  return Boolean(event.attendees?.some((attendee) => attendee.self && attendee.responseStatus === "declined"));
+}
+
 export function shouldSyncEvent(event: CalendarEvent): boolean {
   if (event.status === "cancelled") return false;
   if (event.eventType && event.eventType !== "default") return false;
   if (!event.start || !event.end) return false;
   if ((!event.start.date && !event.start.dateTime) || (!event.end.date && !event.end.dateTime)) return false;
-  if (event.attendees?.some((attendee) => attendee.self && attendee.responseStatus === "declined")) return false;
+  if (isSelfDeclined(event)) return false;
   return true;
 }
 
@@ -1521,11 +1783,19 @@ export function getConfig(env: Env) {
     throw new Error("invalid_max_subrequests");
   }
 
+  const rawFullSyncIntervalDays = env.FULL_SYNC_INTERVAL_DAYS !== undefined
+    ? Number(env.FULL_SYNC_INTERVAL_DAYS)
+    : DEFAULT_FULL_SYNC_INTERVAL_DAYS;
+  if (!Number.isFinite(rawFullSyncIntervalDays) || rawFullSyncIntervalDays < 0) {
+    throw new Error("invalid_full_sync_interval_days");
+  }
+
   return {
     calendarAId: env.CALENDAR_A_ID,
     calendarBId: env.CALENDAR_B_ID,
     syncDays,
     maxSubrequests: Math.floor(rawMaxSubrequests),
+    fullSyncIntervalMs: rawFullSyncIntervalDays * 24 * 60 * 60 * 1000,
     enableDeleteSync: parseBoolean(env.ENABLE_DELETE_SYNC)
   };
 }

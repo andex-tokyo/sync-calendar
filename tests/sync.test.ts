@@ -13,8 +13,10 @@ import {
   getConfig,
   isPermanentEventError,
   isRetryableGoogleError,
+  isSelfDeclined,
   isWithinSyncWindow,
   normalizeDateTime,
+  parseRetryAfterMs,
   runSync,
   shouldSyncEvent,
   syncRange,
@@ -105,6 +107,7 @@ class FakeGoogleCalendarServer {
   deleteReturn410ForIds = new Set<string>();
   patchForbiddenForIds = new Set<string>();
   patch412OnceForIds = new Set<string>();
+  delete412OnceForIds = new Set<string>();
   rateLimit403Once = false;
   private rateLimit403Triggered = false;
 
@@ -132,6 +135,11 @@ class FakeGoogleCalendarServer {
       etag: `"etag-${++this.seq}"`,
       seq: ++this.seq
     });
+  }
+
+  hardDeleteEvent(calendarId: string, eventId: string): void {
+    const cal = this.calendars.get(calendarId)!;
+    cal.delete(eventId);
   }
 
   restoreEvent(calendarId: string, eventId: string, updated?: string): void {
@@ -360,6 +368,19 @@ class FakeGoogleCalendarServer {
         if (!existing || existing.status === "cancelled") {
           return new Response(JSON.stringify({ error: { code: 410, message: "Resource has been deleted" } }), { status: 410 });
         }
+        if (this.delete412OnceForIds.has(eventId)) {
+          this.delete412OnceForIds.delete(eventId);
+          this.putEvent(calendarId, {
+            ...existing,
+            summary: `${existing.summary} (concurrent before delete)`,
+            updated: new Date(Date.now() + 120_000).toISOString()
+          });
+          return new Response(JSON.stringify({ error: { code: 412, message: "Precondition Failed" } }), { status: 412 });
+        }
+        const ifMatch = headersObj["if-match"];
+        if (ifMatch && existing.etag && ifMatch !== existing.etag) {
+          return new Response(JSON.stringify({ error: { code: 412, message: "Precondition Failed" } }), { status: 412 });
+        }
         this.cancelEvent(calendarId, eventId);
         return new Response(null, { status: 204 });
       }
@@ -454,14 +475,27 @@ describe("pure helper validation", () => {
     assert.equal(isWithinSyncWindow(farFuture, range), false);
   });
 
-  it("classifies Google 403 rate limits vs permanent errors", () => {
+  it("classifies Google 403 rate limits, event-level 403, and calendar permission 403", () => {
     assert.equal(isRetryableGoogleError(403, '{"reason":"rateLimitExceeded"}'), true);
     assert.equal(isRetryableGoogleError(403, '{"reason":"userRateLimitExceeded"}'), true);
     assert.equal(isRetryableGoogleError(403, '{"reason":"forbiddenForNonOrganizer"}'), false);
     assert.equal(isPermanentEventError(new GoogleApiError(403, '{"reason":"rateLimitExceeded"}')), false);
     assert.equal(isPermanentEventError(new GoogleApiError(403, '{"reason":"forbiddenForNonOrganizer"}')), true);
+    assert.equal(isPermanentEventError(new GoogleApiError(403, '{"reason":"insufficientPermissions"}')), false);
+    assert.equal(isPermanentEventError(new GoogleApiError(403, '{"reason":"forbidden"}')), false);
     assert.equal(isPermanentEventError(new GoogleApiError(400, "Invalid start time.")), true);
     assert.equal(isPermanentEventError(new GoogleApiError(429, "Too many requests")), false);
+  });
+
+  it("caps Retry-After duration and parses numeric and HTTP-date headers", () => {
+    assert.equal(parseRetryAfterMs(null), null);
+    assert.equal(parseRetryAfterMs("0"), null);
+    assert.equal(parseRetryAfterMs("3"), 3000);
+    assert.equal(parseRetryAfterMs("600"), 15_000);
+    const futureDate = new Date(Date.now() + 60_000).toUTCString();
+    assert.equal(parseRetryAfterMs(futureDate), 15_000);
+    assert.equal(isSelfDeclined({ id: "x", attendees: [{ self: true, responseStatus: "declined" }] }), true);
+    assert.equal(isSelfDeclined({ id: "x", attendees: [{ self: true, responseStatus: "accepted" }] }), false);
   });
 
   it("validates getConfig constraints and compareUpdated with invalid timestamps", () => {
@@ -906,5 +940,294 @@ describe("end-to-end sync consistency scenarios", () => {
     assert.equal(db.prepare("SELECT COUNT(*) AS c FROM event_pairs").get()?.c, 1);
     // Only the 2 initial list calls should have been made
     assert.equal(api.requests.length, 2);
+  });
+
+  it("does not livelock when one calendar falls back to 410 full sync with more pairs than MAX_SUBREQUESTS", async () => {
+    const { env, db } = createTestEnv({ MAX_SUBREQUESTS: "10" });
+    const api = new FakeGoogleCalendarServer();
+    api.install();
+
+    for (let i = 1; i <= 20; i++) {
+      api.putEvent(CAL_A, {
+        id: `a-live-${i}`,
+        summary: `Livelock Test ${i}`,
+        start: { dateTime: futureIso(i, 10) },
+        end: { dateTime: futureIso(i, 11) }
+      });
+    }
+
+    // Complete initial sync across batched runs
+    let runs = 0;
+    let res = await runSync(env, "manual");
+    while (res.partial && runs < 10) {
+      runs++;
+      res = await runSync(env, "manual");
+    }
+    assert.equal(res.partial, false);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM event_pairs").get()?.c, 20);
+
+    // Expire ONLY calendar A's syncToken (410 Gone); B remains on incremental sync with 0 changes
+    const stateA = db.prepare("SELECT sync_token FROM sync_state WHERE calendar_id = ?").get(CAL_A) as { sync_token: string };
+    api.force410SyncTokens.add(stateA.sync_token);
+
+    const beforeReqCount = api.requests.length;
+    const recovery = await runSync(env, "manual");
+    const recoveryReqs = api.requests.slice(beforeReqCount);
+
+    assert.equal(recovery.ok, true);
+    assert.equal(recovery.partial, false);
+    assert.equal(recovery.stats?.fullSyncs, 1);
+    assert.equal(recovery.stats?.incrementalSyncs, 1);
+    assert.equal(recovery.stats?.deferred, 0);
+    // 410 attempt + full sync list A + incremental list B = 3 requests total (0 per-event GETs!)
+    assert.equal(recoveryReqs.length, 3);
+  });
+
+  it("propagates recurring master cancellation to all expanded instance pairs", async () => {
+    const { env, db } = createTestEnv();
+    const api = new FakeGoogleCalendarServer();
+    api.install();
+
+    api.putEvent(CAL_A, {
+      id: "series1_20260601T100000Z",
+      summary: "Weekly Standup",
+      start: { dateTime: futureIso(2, 10) },
+      end: { dateTime: futureIso(2, 11) }
+    });
+    api.putEvent(CAL_A, {
+      id: "series1_20260608T100000Z",
+      summary: "Weekly Standup",
+      start: { dateTime: futureIso(9, 10) },
+      end: { dateTime: futureIso(9, 11) }
+    });
+
+    const r1 = await runSync(env, "manual");
+    assert.equal(r1.stats?.createdB, 2);
+
+    // Simulate Google deleting the series: instances disappear (404) and only cancelled master ID appears in incremental list
+    api.hardDeleteEvent(CAL_A, "series1_20260601T100000Z");
+    api.hardDeleteEvent(CAL_A, "series1_20260608T100000Z");
+    api.putEvent(CAL_A, { id: "series1", status: "cancelled" });
+
+    const r2 = await runSync(env, "manual");
+    assert.equal(r2.ok, true);
+    assert.equal(r2.stats?.deletedB, 2);
+    const activeB = [...api.calendars.get(CAL_B)!.values()].filter((e) => e.status !== "cancelled");
+    assert.equal(activeB.length, 0);
+    const deletedCount = (db.prepare("SELECT COUNT(*) AS c FROM event_pairs WHERE status = 'deleted'").get() as { c: number }).c;
+    assert.equal(deletedCount, 2);
+  });
+
+  it("protects concurrent edit during DELETE using If-Match and retries safely on 412", async () => {
+    const { env, db } = createTestEnv();
+    const api = new FakeGoogleCalendarServer();
+    api.install();
+
+    api.putEvent(CAL_A, {
+      id: "a-del-etag",
+      summary: "Meeting",
+      start: { dateTime: futureIso(5, 10) },
+      end: { dateTime: futureIso(5, 11) },
+      updated: "2026-06-01T10:00:00Z"
+    });
+    await runSync(env, "manual");
+    const bId = (db.prepare("SELECT calendar_b_event_id FROM event_pairs WHERE calendar_a_event_id = 'a-del-etag'").get() as { calendar_b_event_id: string }).calendar_b_event_id;
+
+    // Delete on A, and inject a newer concurrent edit on B right before DELETE arrives -> 412
+    api.cancelEvent(CAL_A, "a-del-etag", "2026-06-01T10:05:00Z");
+    api.delete412OnceForIds.add(bId);
+
+    const beforeTokenA = (db.prepare("SELECT sync_token FROM sync_state WHERE calendar_id = ?").get(CAL_A) as { sync_token: string }).sync_token;
+    const r2 = await runSync(env, "manual");
+    assert.equal(r2.ok, true);
+    assert.equal(r2.partial, true);
+    assert.equal(r2.stats?.deletedB, 0);
+    assert.equal(
+      (db.prepare("SELECT sync_token FROM sync_state WHERE calendar_id = ?").get(CAL_A) as { sync_token: string }).sync_token,
+      beforeTokenA
+    );
+    // Verify If-Match header was sent on DELETE
+    const deleteReq = api.requests.find((req) => req.method === "DELETE" && req.url.includes(bId));
+    assert.ok(deleteReq?.headers["if-match"]);
+
+    // Next sync sees B's newer concurrent edit over A's older delete -> recreates A and preserves B
+    const r3 = await runSync(env, "manual");
+    assert.equal(r3.ok, true);
+    assert.equal(r3.partial, false);
+    assert.equal(r3.stats?.createdA, 1);
+    assert.equal(api.calendars.get(CAL_B)!.get(bId)?.status, "confirmed");
+    assert.equal(api.calendars.get(CAL_B)!.get(bId)?.summary, "Meeting (concurrent before delete)");
+  });
+
+  it("defers delete-vs-update conflict when remaining budget cannot afford timestamp verification instead of deleting", async () => {
+    const { env, db } = createTestEnv({ MAX_SUBREQUESTS: "10" });
+    const api = new FakeGoogleCalendarServer();
+    api.stripUpdatedOnCancelledList = true;
+    api.install();
+
+    // Seed 7 dummy events + 1 conflict target so budget reaches exactly 1 remaining at the conflict event
+    for (let i = 1; i <= 7; i++) {
+      api.putEvent(CAL_A, {
+        id: `a-pad-${i}`,
+        summary: `Pad ${i}`,
+        start: { dateTime: futureIso(i + 1, 10) },
+        end: { dateTime: futureIso(i + 1, 11) },
+        updated: "2026-06-01T10:00:00Z"
+      });
+    }
+    api.putEvent(CAL_A, {
+      id: "a-target",
+      summary: "Target",
+      start: { dateTime: futureIso(20, 10) },
+      end: { dateTime: futureIso(20, 11) },
+      updated: "2026-06-01T10:00:00Z"
+    });
+
+    // Complete initial sync
+    let initRes = await runSync(env, "manual");
+    while (initRes.partial) initRes = await runSync(env, "manual");
+
+    const bTargetId = (db.prepare("SELECT calendar_b_event_id FROM event_pairs WHERE calendar_a_event_id = 'a-target'").get() as { calendar_b_event_id: string }).calendar_b_event_id;
+
+    // Create 7 new events on A (uses 2 list + 7 creates = 9 subrequests, leaving exactly 1 budget)
+    for (let i = 1; i <= 7; i++) {
+      api.putEvent(CAL_A, {
+        id: `a-new-${i}`,
+        summary: `New ${i}`,
+        start: { dateTime: futureIso(30 + i, 10) },
+        end: { dateTime: futureIso(30 + i, 11) }
+      });
+    }
+    // Delete a-target at 10:05 (list strips updated), edit b-target later at 10:20
+    api.cancelEvent(CAL_A, "a-target", "2026-06-01T10:05:00Z");
+    api.putEvent(CAL_B, {
+      ...api.calendars.get(CAL_B)!.get(bTargetId)!,
+      summary: "Target Newer Edit",
+      updated: "2026-06-01T10:20:00Z"
+    });
+
+    const r2 = await runSync(env, "manual");
+    assert.equal(r2.ok, true);
+    assert.equal(r2.partial, true);
+    assert.equal(r2.stats?.deletedB, 0);
+    assert.equal(r2.stats?.deferred, 1);
+    assert.equal(api.calendars.get(CAL_B)!.get(bTargetId)?.status, "confirmed");
+
+    // Next sync has full budget, fetches a-target's timestamp (10:05 < 10:20), and recreates A
+    const r3 = await runSync(env, "manual");
+    assert.equal(r3.ok, true);
+    assert.equal(r3.partial, false);
+    assert.equal(r3.stats?.createdA, 1);
+    assert.equal(api.calendars.get(CAL_B)!.get(bTargetId)?.status, "confirmed");
+  });
+
+  it("removes copied event when an accepted invite is later declined, and recreates it if re-accepted", async () => {
+    const { env, db } = createTestEnv();
+    const api = new FakeGoogleCalendarServer();
+    api.install();
+
+    api.putEvent(CAL_A, {
+      id: "a-invite",
+      summary: "Team Sync",
+      start: { dateTime: futureIso(4, 14) },
+      end: { dateTime: futureIso(4, 15) },
+      attendees: [{ self: true, responseStatus: "accepted" }]
+    });
+
+    const r1 = await runSync(env, "manual");
+    assert.equal(r1.stats?.createdB, 1);
+    const bId = (db.prepare("SELECT calendar_b_event_id FROM event_pairs WHERE calendar_a_event_id = 'a-invite'").get() as { calendar_b_event_id: string }).calendar_b_event_id;
+
+    // Decline on A -> B copy is deleted and pair marked deleted
+    api.putEvent(CAL_A, {
+      ...api.calendars.get(CAL_A)!.get("a-invite")!,
+      attendees: [{ self: true, responseStatus: "declined" }]
+    });
+    const r2 = await runSync(env, "manual");
+    assert.equal(r2.ok, true);
+    assert.equal(r2.stats?.deletedB, 1);
+    assert.equal(api.calendars.get(CAL_B)!.get(bId)?.status, "cancelled");
+
+    // Re-accept on A -> B copy is recreated cleanly
+    api.putEvent(CAL_A, {
+      ...api.calendars.get(CAL_A)!.get("a-invite")!,
+      attendees: [{ self: true, responseStatus: "accepted" }]
+    });
+    const r3 = await runSync(env, "manual");
+    assert.equal(r3.ok, true);
+    assert.equal(r3.stats?.createdB, 1);
+    const activeB = [...api.calendars.get(CAL_B)!.values()].filter((e) => e.status !== "cancelled");
+    assert.equal(activeB.length, 1);
+  });
+
+  it("preserves newer edit on surviving side when switching ENABLE_DELETE_SYNC from false to true after deleted side purged (404)", async () => {
+    const { env: envNoDel, db } = createTestEnv({ ENABLE_DELETE_SYNC: "false" });
+    const api = new FakeGoogleCalendarServer();
+    api.install();
+
+    api.putEvent(CAL_A, {
+      id: "a-purged",
+      summary: "Original",
+      start: { dateTime: futureIso(6, 10) },
+      end: { dateTime: futureIso(6, 11) },
+      updated: "2026-06-01T10:00:00Z"
+    });
+    await runSync(envNoDel, "manual");
+    const bId = (db.prepare("SELECT calendar_b_event_id FROM event_pairs WHERE calendar_a_event_id = 'a-purged'").get() as { calendar_b_event_id: string }).calendar_b_event_id;
+
+    // Delete on A while ENABLE_DELETE_SYNC=false -> delete_recorded with deleted_a_at
+    api.cancelEvent(CAL_A, "a-purged", "2026-06-01T10:05:00Z");
+    await runSync(envNoDel, "manual");
+    // Simulate A permanently purged from trash (404) and deleted_a_at being in the past
+    api.hardDeleteEvent(CAL_A, "a-purged");
+    db.prepare("UPDATE event_pairs SET deleted_a_at = '2026-06-01T10:05:00.000Z' WHERE calendar_a_event_id = 'a-purged'").run();
+
+    // Enable delete sync and edit surviving B event at a newer timestamp
+    const envDel: Env = { ...envNoDel, ENABLE_DELETE_SYNC: "true" };
+    api.putEvent(CAL_B, {
+      ...api.calendars.get(CAL_B)!.get(bId)!,
+      summary: "Edited After Delete Recorded",
+      updated: "2026-06-02T10:00:00Z"
+    });
+
+    const r3 = await runSync(envDel, "manual");
+    assert.equal(r3.ok, true);
+    assert.equal(r3.stats?.deletedB, 0);
+    assert.equal(r3.stats?.createdA, 1);
+    assert.equal(api.calendars.get(CAL_B)!.get(bId)?.status, "confirmed");
+  });
+
+  it("triggers periodic full sync when last_full_sync_at exceeds FULL_SYNC_INTERVAL_DAYS to catch rolling-window events", async () => {
+    const { env, db } = createTestEnv({ SYNC_DAYS: "30", FULL_SYNC_INTERVAL_DAYS: "7" });
+    const api = new FakeGoogleCalendarServer();
+    api.install();
+
+    await runSync(env, "manual");
+
+    // Insert an event that already existed in A without advancing incremental sync (simulating previously out-of-window event entering window)
+    const oldSeq = api.seq;
+    api.putEvent(CAL_A, {
+      id: "a-rolling",
+      summary: "Entered Window",
+      start: { dateTime: futureIso(10, 10) },
+      end: { dateTime: futureIso(10, 11) }
+    });
+    // Roll back its seq so incremental sync wouldn't see it
+    api.calendars.get(CAL_A)!.get("a-rolling")!.seq = oldSeq;
+
+    // Incremental sync alone won't see it
+    const rInc = await runSync(env, "manual");
+    assert.equal(rInc.stats?.fullSyncs, 0);
+    assert.equal(rInc.stats?.createdB, 0);
+
+    // Age last_full_sync_at beyond 7 days -> triggers periodic full sync and picks it up
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    db.prepare("UPDATE sync_state SET last_full_sync_at = ?").run(eightDaysAgo);
+
+    const rFull = await runSync(env, "manual");
+    assert.equal(rFull.ok, true);
+    assert.equal(rFull.stats?.fullSyncs, 2);
+    assert.equal(rFull.stats?.createdB, 1);
+    assert.equal(api.calendars.get(CAL_B)!.size, 1);
   });
 });

@@ -6,6 +6,13 @@ account_id = "5d9c68bca6f685d588240bfb6bc7ec79"
 [triggers]
 crons = ["*/15 * * * *"]
 
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
 [[d1_databases]]
 binding = "DB"
 database_name = "calendar_sync_db"
@@ -17,3 +24,4 @@ CALENDAR_B_ID = "tsucchy.me@gmail.com"
 SYNC_DAYS = "365"
 ENABLE_DELETE_SYNC = "true"
 MAX_SUBREQUESTS = "40"
+FULL_SYNC_INTERVAL_DAYS = "7"
