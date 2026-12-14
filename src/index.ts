@@ -147,7 +147,8 @@ const DEFAULT_FULL_SYNC_INTERVAL_DAYS = 7;
 const MAX_RETRY_AFTER_MS = 15 * 1000;
 const D1_IN_CHUNK_SIZE = 80;
 const D1_BATCH_CHUNK_SIZE = 50;
-const MAX_SYNC_RUNS_TO_KEEP = 200;
+const SYNC_RUNS_RETENTION_MS = 48 * 60 * 60 * 1000;
+const RECURRING_INSTANCE_SUFFIX_RE = /_\d{8}(?:T\d{6}Z)?$/;
 
 const jsonHeaders = {
   "content-type": "application/json; charset=utf-8"
@@ -336,7 +337,7 @@ export async function runSync(env: Env, triggerType: TriggerType): Promise<SyncR
     }
 
     await finalizeSuccessfulRun(env, runId, config, aChanges, bChanges, stats, dbBudget);
-    await cleanupOldSyncRuns(env, dbBudget);
+    await cleanupOldSyncRunsIfDue(env, aChanges.fullSync || bChanges.fullSync, dbBudget);
     log("info", "sync_completed", {
       runId,
       triggerType,
@@ -1523,24 +1524,26 @@ async function loadPairMapsForEvents(
 
   // When a recurring master event is deleted, Google incremental sync with singleEvents=true
   // may return only the cancelled master ID without individual cancelled instance IDs (<masterId>_<time>).
+  // Use a binary index range (>= "<id>_" AND < "<id>`") instead of LIKE so SQLite uses INDEX SEARCH
+  // and never hits SQLITE_MAX_LIKE_PATTERN_LENGTH (50 bytes) on long event IDs.
   const expandedMap = new Map<string, EventPair>();
   const prefixStatements: D1PreparedStatement[] = [];
 
   for (const event of aEvents) {
-    if (event.status !== "cancelled" || !event.id || maps.byA.has(event.id)) continue;
+    if (event.status !== "cancelled" || !event.id || maps.byA.has(event.id) || isRecurringInstanceId(event.id)) continue;
     prefixStatements.push(
       env.DB.prepare(
-        "SELECT * FROM event_pairs WHERE calendar_a_event_id LIKE ? ESCAPE '\\' AND status != 'deleted'"
-      ).bind(`${escapeLikePattern(event.id)}\\_%`)
+        "SELECT * FROM event_pairs WHERE calendar_a_event_id >= ? AND calendar_a_event_id < ? AND status != 'deleted'"
+      ).bind(`${event.id}_`, `${event.id}\``)
     );
   }
 
   for (const event of bEvents) {
-    if (event.status !== "cancelled" || !event.id || maps.byB.has(event.id)) continue;
+    if (event.status !== "cancelled" || !event.id || maps.byB.has(event.id) || isRecurringInstanceId(event.id)) continue;
     prefixStatements.push(
       env.DB.prepare(
-        "SELECT * FROM event_pairs WHERE calendar_b_event_id LIKE ? ESCAPE '\\' AND status != 'deleted'"
-      ).bind(`${escapeLikePattern(event.id)}\\_%`)
+        "SELECT * FROM event_pairs WHERE calendar_b_event_id >= ? AND calendar_b_event_id < ? AND status != 'deleted'"
+      ).bind(`${event.id}_`, `${event.id}\``)
     );
   }
 
@@ -1559,8 +1562,8 @@ async function loadPairMapsForEvents(
   return { pairMaps: maps, expandedCancelledPairs: [...expandedMap.values()] };
 }
 
-function escapeLikePattern(value: string): string {
-  return value.replace(/[\\%_]/g, "\\$&");
+function isRecurringInstanceId(eventId: string): boolean {
+  return RECURRING_INSTANCE_SUFFIX_RE.test(eventId);
 }
 
 function addPairToMaps(maps: PairMaps, pair: EventPair): void {
@@ -1732,14 +1735,16 @@ async function finishRun(env: Env, runId: string, status: string, message: strin
     .run();
 }
 
-async function cleanupOldSyncRuns(env: Env, dbBudget?: ApiBudget): Promise<void> {
+async function cleanupOldSyncRunsIfDue(env: Env, force: boolean, dbBudget?: ApiBudget): Promise<void> {
+  const now = new Date();
+  const isDailyWindow = now.getUTCHours() === 0 && now.getUTCMinutes() < 5;
+  if (!force && !isDailyWindow) return;
   if (dbBudget && !dbBudget.canAfford(2)) return;
+
   try {
+    const cutoff = new Date(now.getTime() - SYNC_RUNS_RETENTION_MS).toISOString();
     dbBudget?.consume();
-    await env.DB.prepare(
-      `DELETE FROM sync_runs
-       WHERE id NOT IN (SELECT id FROM sync_runs ORDER BY started_at DESC LIMIT ?)`
-    ).bind(MAX_SYNC_RUNS_TO_KEEP).run();
+    await env.DB.prepare("DELETE FROM sync_runs WHERE started_at < ?").bind(cutoff).run();
   } catch (error) {
     log("warn", "sync_runs_cleanup_failed", { error: errorMessage(error) });
   }

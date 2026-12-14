@@ -1301,4 +1301,37 @@ describe("end-to-end sync consistency scenarios", () => {
     assert.equal(res.partial, false);
     assert.equal(api.calendars.get(CAL_B)!.get("b-match-45")?.summary, "Updated 45");
   });
+
+  it("handles cancelled events with very long IDs (>50 chars) without SQLite LIKE pattern length error", async () => {
+    const { env, db } = createTestEnv();
+    const api = new FakeGoogleCalendarServer();
+    api.install();
+
+    const longMasterId = "external_ical_uid_very_long_identifier_exceeding_fifty_bytes_limit_1234567890";
+    const instanceId = `${longMasterId}_20261220T100000Z`;
+    api.putEvent(CAL_A, {
+      id: instanceId,
+      summary: "Long ID Recurring",
+      start: { dateTime: futureIso(5, 10) },
+      end: { dateTime: futureIso(5, 11) }
+    });
+
+    const r1 = await runSync(env, "manual");
+    assert.equal(r1.ok, true);
+    assert.equal(r1.stats?.createdB, 1);
+
+    // Cancel via long master ID + also inject an unrelated 90-char cancelled event
+    api.hardDeleteEvent(CAL_A, instanceId);
+    api.putEvent(CAL_A, { id: longMasterId, status: "cancelled" });
+    api.putEvent(CAL_A, {
+      id: "unrelated_long_cancelled_event_id_0123456789_0123456789_0123456789_0123456789",
+      status: "cancelled"
+    });
+
+    const r2 = await runSync(env, "manual");
+    assert.equal(r2.ok, true);
+    assert.equal(r2.stats?.deletedB, 1);
+    const deletedCount = (db.prepare("SELECT COUNT(*) AS c FROM event_pairs WHERE status = 'deleted'").get() as { c: number }).c;
+    assert.equal(deletedCount, 1);
+  });
 });

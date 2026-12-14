@@ -15,7 +15,7 @@
 - 今日（全タイムゾーンをカバーするためUTC前日0時）から `SYNC_DAYS` 日先までを同期ウィンドウとして初回フル同期
 - 2回目以降はGoogle Calendar API v3の `syncToken` で増分同期（新規作成は同期ウィンドウ内に制限）。また `FULL_SYNC_INTERVAL_DAYS`（デフォルト7日）ごとに定期フル同期を挟み、時間経過でウィンドウ内に入った既存予定を取りこぼさないように補完
 - `410 Gone` 時は `syncToken` を破棄してフル同期に復帰（未変更の既存ペアは片側通知でも 0 サブリクエストでスキップ）
-- D1にイベントペア、syncToken、OAuthトークン、ロック、実行履歴を保存（対象イベントIDのみ `DB.batch()` で一括取得、`MAX_DB_QUERIES` で D1 クエリ数も上限制御、`sync_runs` は直近200件を保持）
+- D1にイベントペア、syncToken、OAuthトークン、ロック、実行履歴を保存（対象イベントIDのみ `DB.batch()` で一括取得、`MAX_DB_QUERIES` で D1 クエリ数も上限制御、`sync_runs` は直近48時間分を自動保持）
 - Cronと手動実行が重ならないようD1ロックを使用
 - Google APIの `429` / `403 (rateLimitExceeded / userRateLimitExceeded)` / `5xx` をリトライ（`Retry-After` は上限15秒でキャップ、予算残量も考慮）
 - `If-Match` (ETag) により更新・削除時の同時編集競合による上書き・誤削除を防止
